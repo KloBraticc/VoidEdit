@@ -144,7 +144,7 @@ pub enum ExportFormat {
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { scale: 1.0, quality: 20.0, format: ExportFormat::Mp4, hardware: true, fps: 0, upscale: 1, sharpen: 0.4, speed: ExportSpeed::Fastest, rate: ExportRate::Quality, bitrate: 12_000, keyframes: 120, main_profile: false, audio: true, audio_kbps: 192, first_frame: 0, last_frame: 0, open_folder: true }
+        Self { scale: 1.0, quality: 23.0, format: ExportFormat::Mp4, hardware: true, fps: 0, upscale: 1, sharpen: 0.4, speed: ExportSpeed::Balanced, rate: ExportRate::Quality, bitrate: 12_000, keyframes: 250, main_profile: false, audio: true, audio_kbps: 192, first_frame: 0, last_frame: 0, open_folder: true }
     }
 }
 
@@ -477,7 +477,7 @@ fn write_video(project: &Project, library: &Library, plan: &Plan, path: &Path, o
 fn write_hardware(project: &Project, library: &Library, plan: &Plan, path: &Path, options: &ExportOptions, progress: &Progress) -> Result<(), String> {
     let rate = match options.rate {
         ExportRate::Quality => {
-            let bits_per_pixel = 0.15 * 2f64.powf((18.0 - options.quality.clamp(10.0, 40.0) as f64) / 6.0);
+            let bits_per_pixel = 0.06 * 2f64.powf((23.0 - options.quality.clamp(10.0, 40.0) as f64) / 6.0);
             let kbps = ((plan.width * plan.height) as f64 * plan.fps as f64 * bits_per_pixel / 1000.0).clamp(500.0, 200_000.0) as u32;
             hardware::Rate::Quality { qp: options.quality.clamp(10.0, 40.0).round() as u32, kbps }
         }

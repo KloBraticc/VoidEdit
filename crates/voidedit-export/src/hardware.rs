@@ -78,6 +78,7 @@ fn encoder_settings(video: &VideoSettings) -> windows::core::Result<IMFAttribute
         MFCreateAttributes(&mut settings, 6)?;
         let settings = settings.ok_or_else(windows::core::Error::empty)?;
         settings.SetUINT32(&CODECAPI_AVEncMPVGOPSize, video.keyframes)?;
+        settings.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
         match video.rate {
             Rate::Quality { qp, .. } => {
                 settings.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, QUALITY)?;
