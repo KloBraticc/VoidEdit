@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod software;
+
 use std::sync::{Arc, Mutex};
 
 const FALLBACK_ARGUMENT: &str = "--other-renderer";
@@ -11,18 +13,6 @@ fn icon() -> eframe::egui::IconData {
             eframe::egui::IconData { width: image.width(), height: image.height(), rgba: image.into_raw() }
         }
         Err(_) => eframe::egui::IconData::default(),
-    }
-}
-
-struct Software(voidedit_ui::App);
-
-impl egui_software_backend::App for Software {
-    fn ui(&mut self, ui: &mut eframe::egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
-        self.0.show(ui);
-    }
-
-    fn on_exit(&mut self, _context: &eframe::egui::Context) {
-        self.0.close();
     }
 }
 
@@ -68,10 +58,7 @@ fn run(accelerated: bool, project: Option<std::ffi::OsString>) -> bool {
         let options = eframe::NativeOptions { renderer: eframe::Renderer::Glow, viewport: viewport(true), centered: true, ..Default::default() };
         return eframe::run_native("Void Edit", options, Box::new(move |context| Ok(Box::new(build_app(&context.egui_ctx, status, &project))))).is_ok();
     }
-    let mut settings = egui_software_backend::SoftwareBackendAppConfiguration::new();
-    settings.viewport_builder = viewport(false);
-    settings.allow_raster_opt = false;
-    egui_software_backend::run_app_with_software_backend(settings, move |context| Software(build_app(&context, status.clone(), &project))).is_ok()
+    software::run(viewport(false), move |context| build_app(context, status, &project)).is_ok()
 }
 
 fn main() {

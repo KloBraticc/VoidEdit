@@ -179,15 +179,7 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &egui::Context, update_status: Arc<Mutex<String>>) -> Self {
-        let mut fonts = interface_fonts();
-        #[cfg(windows)]
-        if let Some(font) = std::env::var_os("WINDIR").and_then(|folder| std::fs::read(std::path::Path::new(&folder).join("Fonts").join("segoeui.ttf")).ok()) {
-            fonts.font_data.insert("system".to_string(), egui::FontData::from_owned(font).into());
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                family.insert(0, "system".to_string());
-            }
-        }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(interface_fonts());
         let library = Library::default();
         let repaint = ctx.clone();
         let frames = Frames::new(library.clone(), Box::new(move || repaint.request_repaint()));
@@ -3026,6 +3018,13 @@ fn interface_fonts() -> egui::FontDefinitions {
     fonts.families.insert(egui::FontFamily::Proportional, family(&["text", "emoji", "symbols"]));
     fonts.families.insert(egui::FontFamily::Monospace, family(&["code", "text", "emoji", "symbols"]));
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    #[cfg(windows)]
+    if let Some(font) = std::env::var_os("WINDIR").and_then(|folder| std::fs::read(std::path::Path::new(&folder).join("Fonts").join("segoeui.ttf")).ok()) {
+        fonts.font_data.insert("system".to_string(), egui::FontData::from_owned(font).into());
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, "system".to_string());
+        }
+    }
     fonts
 }
 

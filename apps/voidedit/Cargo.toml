@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-egui_software_backend = "0.0.3"
+bytemuck = "1"
+egui_software_backend = { version = "0.0.3", default-features = false, features = ["std"] }
+egui-winit = { version = "0.34", default-features = false }
+softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
+winit = "0.30"
 voidedit-ui.workspace = true
 voidedit-update = { path = "../../crates/voidedit-update" }
 eframe.workspace = true
