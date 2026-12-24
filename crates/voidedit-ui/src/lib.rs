@@ -782,11 +782,17 @@ impl App {
             };
             let folder = voidedit_speech::model_folder(&base);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                voidedit_speech::ensure_model(&folder, say)?;
+                voidedit_speech::ensure_model(&folder, |text| {
+                    say(text);
+                    true
+                })?;
                 say("Reading the audio");
                 let samples = mono_samples(&library, &path, voidedit_speech::SAMPLE_RATE as u32).ok_or("This clip has no audio")?;
                 say("Listening for speech");
-                voidedit_speech::transcribe(&folder, &samples, &language, |amount| say(&format!("Listening for speech: {:.0}%", amount * 100.0)))
+                voidedit_speech::transcribe(&folder, &samples, &language, |amount| {
+                    say(&format!("Listening for speech: {:.0}%", amount * 100.0));
+                    true
+                })
             }))
             .unwrap_or_else(|_| Err("Caption generation stopped unexpectedly".into()));
             if let Ok(mut state) = shared.lock() {
