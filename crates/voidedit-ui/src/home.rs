@@ -7,8 +7,10 @@ use egui_phosphor::regular as ph;
 use serde::{Deserialize, Serialize};
 use voidedit_core::{timecode, Project};
 
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 use crate::{widgets, App};
+
+type Found = std::sync::mpsc::Receiver<Vec<PathBuf>>;
 
 const LABELS: [[u8; 3]; 7] = [[230, 80, 90], [240, 150, 60], [235, 205, 70], [80, 195, 120], [70, 170, 240], [150, 100, 235], [235, 110, 190]];
 const PRESETS: [(&str, u32, u32); 8] = [("1080p", 1920, 1080), ("1440p", 2560, 1440), ("4K", 3840, 2160), ("Vertical", 1080, 1920), ("Square", 1080, 1080), ("Portrait 4:5", 1080, 1350), ("Ultrawide", 2560, 1080), ("Cinema 4K", 4096, 2160)];
@@ -16,7 +18,7 @@ const SORTS: [(&str, Sort); 6] = [("Last opened", Sort::Opened), ("Date created"
 const THUMB_WIDTH: usize = 320;
 const SCAN_DEPTH: u32 = 6;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Entry {
     pub path: String,
@@ -105,6 +107,24 @@ pub struct HomeState {
     confirm_delete: Option<String>,
     empty_trash: bool,
     textures: HashMap<String, Option<egui::TextureHandle>>,
+    sizes: HashMap<String, Option<u64>>,
+    scan: Option<Found>,
+}
+
+impl HomeState {
+    pub fn refresh(&mut self) {
+        self.textures.clear();
+        self.sizes.clear();
+    }
+
+    fn size(&mut self, path: &str) -> Option<u64> {
+        if let Some(size) = self.sizes.get(path) {
+            return *size;
+        }
+        let size = std::fs::metadata(path).ok().map(|data| data.len());
+        self.sizes.insert(path.to_string(), size);
+        size
+    }
 }
 
 enum Action {
@@ -139,9 +159,10 @@ fn ago(seconds: u64) -> String {
     }
 }
 
-fn size_text(bytes: u64) -> String {
+pub(crate) fn size_text(bytes: u64) -> String {
     match bytes {
-        0..=1_048_575 => format!("{:.0} KB", bytes as f64 / 1024.0),
+        0..=1_048_575 => format!("{:.0} KB", (bytes as f64 / 1024.0).ceil()),
+        1_073_741_824.. => format!("{:.1} GB", bytes as f64 / 1_073_741_824.0),
         _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
     }
 }
@@ -162,16 +183,21 @@ fn projects_folder() -> Option<PathBuf> {
 }
 
 pub(crate) fn new_project_path(name: &str) -> Option<PathBuf> {
-    projects_folder().map(|folder| unique_path(&folder, name))
+    projects_folder().map(|folder| unique_path(&folder, name, "voidedit"))
 }
 
-fn unique_path(folder: &Path, name: &str) -> PathBuf {
+pub(crate) fn clean_name(name: &str) -> Option<String> {
     let clean: String = name.chars().filter(|c| c.is_alphanumeric() || " -_()".contains(*c)).collect();
-    let clean = if clean.trim().is_empty() { "Untitled".to_string() } else { clean.trim().to_string() };
-    let mut path = folder.join(format!("{clean}.voidedit"));
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+pub(crate) fn unique_path(folder: &Path, name: &str, extension: &str) -> PathBuf {
+    let clean = clean_name(name).unwrap_or_else(|| "Untitled".to_string());
+    let mut path = folder.join(format!("{clean}.{extension}"));
     let mut number = 2;
     while path.exists() {
-        path = folder.join(format!("{clean} {number}.voidedit"));
+        path = folder.join(format!("{clean} {number}.{extension}"));
         number += 1;
     }
     path
@@ -193,7 +219,10 @@ fn scan(folder: &Path, depth: u32, found: &mut Vec<PathBuf>) {
 
 pub(crate) fn reveal(path: &str) {
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{path}\"")).spawn();
+    }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -208,11 +237,8 @@ impl Library {
     }
 
     pub fn save(&self) {
-        if let (Some(folder), Ok(text)) = (Settings::folder(), serde_json::to_string_pretty(self)) {
-            let temporary = folder.join("projects.json.tmp");
-            if std::fs::write(&temporary, text).is_ok() {
-                let _ = std::fs::rename(&temporary, folder.join("projects.json"));
-            }
+        if let (Some(folder), Ok(text)) = (Settings::folder(), serde_json::to_vec(self)) {
+            let _ = settings::replace_file(&folder.join("projects.json"), &text);
         }
     }
 
@@ -234,27 +260,41 @@ impl Library {
     }
 
     pub fn record(&mut self, path: &Path, project: &Project, opened: bool) {
+        if self.note(path, project, opened) {
+            self.save();
+        }
+    }
+
+    fn note(&mut self, path: &Path, project: &Project, opened: bool) -> bool {
         let text = path.to_string_lossy().into_owned();
-        if self.entry(&text).is_none() {
-            self.entries.push(Entry { path: text.clone(), created: now(), opened: now(), ..Entry::default() });
+        let position = self.entries.iter().position(|entry| entry.path == text).unwrap_or_else(|| {
+            self.entries.push(Entry { path: text, created: now(), opened: now(), ..Entry::default() });
+            self.entries.len() - 1
+        });
+        let entry = &mut self.entries[position];
+        let before = entry.clone();
+        entry.name = path.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+        if opened {
+            entry.opened = now();
         }
-        if let Some(entry) = self.entry(&text) {
-            entry.name = path.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
-            if opened {
-                entry.opened = now();
-            }
-            entry.width = project.width;
-            entry.height = project.height;
-            entry.fps = project.fps;
-            entry.frames = project.end_frame();
-            entry.clips = project.clips.len();
+        entry.width = project.width;
+        entry.height = project.height;
+        entry.fps = project.fps;
+        entry.frames = project.end_frame();
+        entry.clips = project.clips.len();
+        *entry != before || before.name.is_empty()
+    }
+
+    fn forget(&mut self, path: &str) {
+        self.entries.retain(|entry| entry.path != path);
+        if let Some(thumb) = thumb_path(path) {
+            let _ = std::fs::remove_file(thumb);
         }
-        self.save();
     }
 }
 
 impl App {
-    pub(crate) fn save_thumbnail(&self) {
+    pub(crate) fn save_thumbnail(&mut self) {
         let Some(path) = self.path.as_ref().and_then(|path| thumb_path(&path.to_string_lossy())) else { return };
         let (width, height) = (self.preview.width, self.preview.height);
         if width == 0 || height == 0 || self.preview.pixels.chunks_exact(4).all(|pixel| pixel[0] < 6 && pixel[1] < 6 && pixel[2] < 6) {
@@ -270,52 +310,61 @@ impl App {
             }
         }
         let _ = image::save_buffer(path, &pixels, out_width as u32, out_height as u32, image::ColorType::Rgba8);
-    }
-
-    pub(crate) fn go_home(&mut self) {
-        self.playing = false;
-        if self.path.is_none() && !self.project.clips.is_empty() {
-            self.path = projects_folder().map(|folder| unique_path(&folder, "Untitled"));
-        }
-        if let Some(path) = self.path.clone() {
-            if self.write_project(&path).is_ok() {
-                self.projects.record(&path, &self.project, false);
-                self.save_thumbnail();
-                self.home.textures.remove(&path.to_string_lossy().into_owned());
-            }
-        }
-        self.show_home = true;
+        self.home.textures.clear();
     }
 
     fn create_project(&mut self, draft: &Draft) {
-        let Some(folder) = projects_folder() else {
+        let Some(path) = new_project_path(&draft.name) else {
             self.status = "Could not create the projects folder".to_string();
             return;
         };
-        let path = unique_path(&folder, &draft.name);
-        self.project = Project { width: draft.width.max(16) & !1, height: draft.height.max(16) & !1, fps: draft.fps.clamp(1, 240), motion_blur: self.settings.motion_blur.clone(), ..Project::default() };
-        self.committed = self.project.clone();
-        self.path = Some(path.clone());
-        self.selected = None;
-        self.frame = 0;
-        match self.write_project(&path) {
-            Ok(()) => {
-                self.saved_project = Some(self.project.clone());
-                self.projects.record(&path, &self.project, true);
-                if let Some(entry) = self.projects.entry(&path.to_string_lossy()) {
-                    entry.collection = draft.collection.clone();
-                }
-                self.projects.save();
-                self.show_home = false;
-            }
-            Err(error) => self.status = format!("Could not create the project: {error}"),
+        if !self.leave_project() {
+            return;
         }
+        let project = Project { width: draft.width.max(16) & !1, height: draft.height.max(16) & !1, fps: draft.fps.clamp(1, 240), ..self.blank_project() };
+        if let Err(error) = Self::write_project(&path, &project) {
+            self.status = format!("Could not create the project: {error}");
+            return;
+        }
+        self.projects.note(&path, &project, true);
+        if let Some(entry) = self.projects.entry(&path.to_string_lossy()) {
+            entry.collection = draft.collection.clone();
+        }
+        self.projects.save();
+        self.load_project(project, Some(path));
+        self.show_home = false;
+    }
+
+    fn start_scan(&mut self, folder: PathBuf) {
+        let (sender, found) = std::sync::mpsc::channel();
+        let repaint = self.context.clone();
+        let spawned = std::thread::Builder::new().name("scan".into()).spawn(move || {
+            let mut paths = Vec::new();
+            scan(&folder, SCAN_DEPTH, &mut paths);
+            let _ = sender.send(paths);
+            repaint.request_repaint();
+        });
+        if spawned.is_ok() {
+            self.home.scan = Some(found);
+            self.status = "Looking for projects".to_string();
+        }
+    }
+
+    fn finish_scan(&mut self) {
+        let Some(found) = self.home.scan.as_ref().and_then(|scan| scan.try_recv().ok()) else { return };
+        self.home.scan = None;
+        for path in &found {
+            self.add_existing(path);
+        }
+        self.projects.save();
+        self.home.refresh();
+        self.status = format!("Found {} projects", found.len());
     }
 
     fn add_existing(&mut self, path: &Path) {
         if let Some(project) = std::fs::read_to_string(path).ok().and_then(|text| Project::from_json(&text).ok()) {
             let known = self.projects.entry(&path.to_string_lossy()).is_some();
-            self.projects.record(path, &project, false);
+            self.projects.note(path, &project, false);
             if !known {
                 if let Some(entry) = self.projects.entry(&path.to_string_lossy()) {
                     entry.opened = std::fs::metadata(path).ok().and_then(|data| data.modified().ok()).and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |time| time.as_secs());
@@ -341,17 +390,16 @@ impl App {
             && home.color.is_none_or(|color| entry.color == Some(color))
     }
 
-    fn visible(&self) -> Vec<Entry> {
+    fn visible(&mut self) -> Vec<Entry> {
         let mut list: Vec<Entry> = self.projects.entries.iter().filter(|entry| self.matches(entry)).cloned().collect();
         let view = &self.settings.home;
-        let size = |entry: &Entry| std::fs::metadata(&entry.path).map_or(0, |data| data.len());
         match view.sort {
             Sort::Opened => list.sort_by_key(|entry| entry.opened),
             Sort::Created => list.sort_by_key(|entry| entry.created),
-            Sort::Name => list.sort_by_key(|entry| entry.name.to_lowercase()),
+            Sort::Name => list.sort_by_cached_key(|entry| entry.name.to_lowercase()),
             Sort::Length => list.sort_by_key(|entry| entry.frames as u64 * 1000 / entry.fps.max(1) as u64),
             Sort::Clips => list.sort_by_key(|entry| entry.clips),
-            Sort::Size => list.sort_by_key(size),
+            Sort::Size => list.sort_by_cached_key(|entry| self.home.size(&entry.path)),
         }
         if !view.ascending {
             list.reverse();
@@ -374,6 +422,7 @@ impl App {
 
     pub(crate) fn show_home(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
+        self.finish_scan();
         let accent = self.accent();
         let theme = self.settings.theme.clone();
         let [r, g, b] = theme.card;
@@ -504,21 +553,14 @@ impl App {
                 self.home.draft = Some(Draft { name: "Untitled".to_string(), width: 1920, height: 1080, fps: 30, collection: String::new() });
             }
             if widgets::primary_card(ui, ph::FOLDER_OPEN, "Open file", "Open a .voidedit project", accent, false).clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Void Edit project", &["voidedit"]).pick_file() {
-                    self.open_path(path);
-                }
+                self.open();
             }
             if widgets::primary_card(ui, ph::SPARKLE, "Import animation", "Lottie exported from After Effects", accent, false).clicked() {
                 self.import_lottie();
             }
             if widgets::primary_card(ui, ph::MAGNIFYING_GLASS, "Find projects", "Scan a folder and add them all", accent, false).clicked() {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    let mut found = Vec::new();
-                    scan(&folder, SCAN_DEPTH, &mut found);
-                    for path in &found {
-                        self.add_existing(path);
-                    }
-                    self.status = format!("Found {} projects", found.len());
+                    self.start_scan(folder);
                 }
             }
         });
@@ -561,9 +603,7 @@ impl App {
                 }
             });
         });
-        if changed {
-            self.settings.save();
-        }
+        self.settings_changed |= changed;
     }
 
     fn home_projects(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, accent: Color32) -> Option<Action> {
@@ -620,7 +660,7 @@ impl App {
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, picture + if details { 52.0 } else { 26.0 }), Sense::click());
         let hover = ctx.animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.14);
         let painter = ui.painter_at(rect.expand(3.0));
-        let missing = !Path::new(&entry.path).exists();
+        let missing = self.home.size(&entry.path).is_none();
         painter.rect_filled(rect, 6.0_f32, widgets::mix(self.shade(0.3), accent, hover * 0.16));
         let image = Rect::from_min_size(rect.min, Vec2::new(width, picture));
         painter.rect_filled(image, 6.0_f32, Color32::from_gray(12));
@@ -665,7 +705,7 @@ impl App {
         }
         let text = ui.visuals().text_color();
         painter.text(rect.left_center() + Vec2::new(96.0, 0.0), egui::Align2::LEFT_CENTER, &entry.name, egui::FontId::proportional(13.0), text);
-        let size = std::fs::metadata(&entry.path).map_or_else(|_| "Missing".to_string(), |data| size_text(data.len()));
+        let size = self.home.size(&entry.path).map_or_else(|| "Missing".to_string(), size_text);
         let line = format!("{}   {} x {}   {} fps   {} clips   {}   {}", timecode(entry.frames, entry.fps.max(1)), entry.width, entry.height, entry.fps, entry.clips, size, ago(entry.opened));
         painter.text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, line, egui::FontId::proportional(11.0), Color32::GRAY);
         if entry.favorite {
@@ -766,7 +806,7 @@ impl App {
             Action::Duplicate(path) => {
                 let source = PathBuf::from(&path);
                 if let (Some(folder), Some(entry)) = (source.parent().map(Path::to_path_buf), self.projects.entry(&path).cloned()) {
-                    let copy = unique_path(&folder, &format!("{} copy", entry.name));
+                    let copy = unique_path(&folder, &format!("{} copy", entry.name), "voidedit");
                     if std::fs::copy(&source, &copy).is_ok() {
                         self.projects.entries.push(Entry { path: copy.to_string_lossy().into_owned(), name: copy.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned()), created: now(), opened: now(), favorite: false, ..entry });
                         if let (Some(from), Some(to)) = (thumb_path(&path), thumb_path(&copy.to_string_lossy())) {
@@ -798,19 +838,19 @@ impl App {
                     entry.trashed = trashed;
                 }
             }
-            Action::Forget(path) => self.projects.entries.retain(|entry| entry.path != path),
+            Action::Forget(path) => self.projects.forget(&path),
             Action::Delete(path) => self.home.confirm_delete = Some(path),
         }
+        self.home.refresh();
         self.projects.save();
     }
 
     fn delete_project(&mut self, path: &str) {
-        let _ = std::fs::remove_file(path);
-        if let Some(thumb) = thumb_path(path) {
-            let _ = std::fs::remove_file(thumb);
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => self.status = format!("Could not delete the project: {error}"),
+            _ => self.projects.forget(path),
         }
-        self.projects.entries.retain(|entry| entry.path != path);
-        self.home.textures.remove(path);
+        self.home.refresh();
     }
 
     fn home_dialogs(&mut self, ctx: &egui::Context, accent: Color32) {
@@ -884,27 +924,7 @@ impl App {
                 });
             });
             if done {
-                let source = PathBuf::from(&path);
-                if let Some(folder) = source.parent() {
-                    let target = unique_path(folder, &name);
-                    if std::fs::rename(&source, &target).is_ok() {
-                        let text = target.to_string_lossy().into_owned();
-                        if let (Some(from), Some(to)) = (thumb_path(&path), thumb_path(&text)) {
-                            let _ = std::fs::rename(from, to);
-                        }
-                        if self.path.as_deref() == Some(source.as_path()) {
-                            self.path = Some(target.clone());
-                        }
-                        if let Some(entry) = self.projects.entry(&path) {
-                            entry.path = text;
-                            entry.name = target.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
-                        }
-                        self.home.textures.remove(&path);
-                        self.projects.save();
-                    } else {
-                        self.status = "Could not rename the project".to_string();
-                    }
-                }
+                self.rename_project(Path::new(&path), &name);
             } else if keep {
                 self.home.rename = Some((path, name));
             }

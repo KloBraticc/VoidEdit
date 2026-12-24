@@ -1,14 +1,12 @@
 pub mod lottie;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ab_glyph::{Font, FontArc, FontVec, ScaleFont};
 use voidedit_core::TextStyle;
 use rayon::prelude::*;
 use voidedit_core::{Blend, Clip, Effect, MaskShape, Project, Shape, TrackKind, Transition};
 
-const FONT: &[u8] = include_bytes!("../../../assets/Inter-Medium.ttf");
 
 #[derive(Default)]
 pub struct Frame {
@@ -17,10 +15,42 @@ pub struct Frame {
     pub pixels: Vec<u8>,
 }
 
-pub struct Image {
-    pub width: usize,
-    pub height: usize,
-    pub pixels: Vec<u8>,
+pub use voidedit_core::RgbaImage as Image;
+
+const LARGEST_SHRINK: f32 = 32.0;
+const MIX_BYTES: usize = 65_536;
+
+fn pick(image: &Image, u: f32, v: f32, sharp: bool) -> Option<([f32; 3], f32)> {
+    let texel = |column: usize, row: usize| image.pixels.get((row * image.width + column) * 4..(row * image.width + column) * 4 + 4);
+    let straight = |pixel: &[u8]| ([pixel[0] as f32, pixel[1] as f32, pixel[2] as f32], pixel[3] as f32 / 255.0);
+    let (last_x, last_y) = (image.width.checked_sub(1)?, image.height.checked_sub(1)?);
+    if sharp {
+        let column = (u * image.width as f32).max(0.0) as usize;
+        let row = (v * image.height as f32).max(0.0) as usize;
+        return texel(column.min(last_x), row.min(last_y)).map(straight);
+    }
+    let x = (u * image.width as f32 - 0.5).clamp(0.0, last_x as f32);
+    let y = (v * image.height as f32 - 0.5).clamp(0.0, last_y as f32);
+    let (left, top) = (x as usize, y as usize);
+    let (across, down) = (x - left as f32, y - top as f32);
+    if across < 0.004 && down < 0.004 {
+        return texel(left, top).map(straight);
+    }
+    let (right, bottom) = ((left + 1).min(last_x), (top + 1).min(last_y));
+    let corners = [(texel(left, top)?, (1.0 - across) * (1.0 - down)), (texel(right, top)?, across * (1.0 - down)), (texel(left, bottom)?, (1.0 - across) * down), (texel(right, bottom)?, across * down)];
+    let mut color = [0.0f32; 3];
+    let mut alpha = 0.0;
+    for (pixel, weight) in corners {
+        let weight = weight * pixel[3] as f32;
+        alpha += weight;
+        for (out, value) in color.iter_mut().zip(pixel) {
+            *out += *value as f32 * weight;
+        }
+    }
+    if alpha <= 0.0 {
+        return Some(([0.0; 3], 0.0));
+    }
+    Some((color.map(|channel| channel / alpha), alpha / 255.0))
 }
 
 #[derive(Clone, Copy)]
@@ -68,17 +98,33 @@ impl Lut {
     }
 
     fn apply(&self, color: [f32; 3]) -> [f32; 3] {
-        let n = self.size - 1;
-        let at = |channel: f32| ((channel / 255.0).clamp(0.0, 1.0) * n as f32).round() as usize;
-        let value = self.table[at(color[2]) * self.size * self.size + at(color[1]) * self.size + at(color[0])];
-        value.map(|channel| channel * 255.0)
+        let last = self.size - 1;
+        let split = color.map(|channel| {
+            let position = (channel / 255.0).clamp(0.0, 1.0) * last as f32;
+            let base = (position as usize).min(last - 1);
+            (base, position - base as f32)
+        });
+        let mut result = [0.0f32; 3];
+        for corner in 0..8usize {
+            let mut weight = 255.0;
+            let mut index = 0;
+            for channel in (0..3).rev() {
+                let (base, fraction) = split[channel];
+                let upper = corner >> channel & 1;
+                weight *= if upper == 1 { fraction } else { 1.0 - fraction };
+                index = index * self.size + base + upper;
+            }
+            for (out, value) in result.iter_mut().zip(self.table[index]) {
+                *out += value * weight;
+            }
+        }
+        result
     }
 }
 
 fn load_lut(path: &str) -> Option<Arc<Lut>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Lut>>>>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
-    cache.entry(path.to_string()).or_insert_with(|| std::fs::read_to_string(path).ok().and_then(|text| Lut::parse(&text)).map(Arc::new)).clone()
+    static LUTS: voidedit_fx::FileCache<Lut> = voidedit_fx::FileCache::new();
+    LUTS.get(path, |path| std::fs::read_to_string(path).ok().and_then(|text| Lut::parse(&text)).ok_or_else(|| "This LUT could not be read".to_string())).ok()
 }
 
 fn convolve(image: &Image, kernel: [f32; 9], keep_alpha: bool) -> Image {
@@ -105,8 +151,8 @@ fn convolve(image: &Image, kernel: [f32; 9], keep_alpha: bool) -> Image {
     Image { width, height, pixels }
 }
 
-fn glow(image: &Image, amount: f32) -> Image {
-    let soft = blur(image, 6);
+fn glow(image: &Image, amount: f32, density: f32) -> Image {
+    let soft = blur(image, ((6.0 * density).round() as usize).max(1));
     let mut pixels = image.pixels.clone();
     for (pixel, halo) in pixels.chunks_exact_mut(4).zip(soft.pixels.chunks_exact(4)) {
         for channel in 0..3 {
@@ -134,6 +180,7 @@ pub struct Resolved {
     pub flip_y: bool,
     pub blend: Blend,
     pub noise: f32,
+    pub seed: u32,
     pub key: Option<([f32; 3], f32, f32)>,
     pub mask: voidedit_core::Mask,
     pub wipe_x: f32,
@@ -319,21 +366,23 @@ fn mask_alpha(mask: &voidedit_core::Mask, u: f32, v: f32) -> f32 {
             return 1.0;
         }
         let mut inside = false;
-        let smoothed;
-        let points: &[[f32; 2]] = if mask.smooth {
-            smoothed = smooth_points(&mask.points);
-            &smoothed
-        } else {
-            &mask.points
-        };
-        let mut previous = points[points.len() - 1];
-        for point in points {
-            if (point[1] > v) != (previous[1] > v) && u < (previous[0] - point[0]) * (v - point[1]) / (previous[1] - point[1]) + point[0] {
+        let mut nearest = f32::MAX;
+        let mut previous = mask.points[mask.points.len() - 1];
+        for point in &mask.points {
+            let (along_x, along_y) = (previous[0] - point[0], previous[1] - point[1]);
+            if (point[1] > v) != (previous[1] > v) && u < along_x * (v - point[1]) / along_y + point[0] {
                 inside = !inside;
+            }
+            if mask.feather > 0.0 {
+                let (from_x, from_y) = (u - point[0], v - point[1]);
+                let t = ((from_x * along_x + from_y * along_y) / (along_x * along_x + along_y * along_y).max(1e-12)).clamp(0.0, 1.0);
+                nearest = nearest.min((from_x - along_x * t).powi(2) + (from_y - along_y * t).powi(2));
             }
             previous = *point;
         }
-        return if inside != mask.invert { 1.0 } else { 0.0 };
+        let signed = if inside { nearest.sqrt() } else { -nearest.sqrt() };
+        let alpha = if mask.feather > 0.0 { (signed / mask.feather + 0.5).clamp(0.0, 1.0) } else { inside as u8 as f32 };
+        return if mask.invert { 1.0 - alpha } else { alpha };
     }
     let (dx, dy) = ((u - mask.x) / (mask.width / 2.0).max(0.001), (v - mask.y) / (mask.height / 2.0).max(0.001));
     let distance = match mask.shape {
@@ -490,9 +539,10 @@ const FALLBACK_FONTS: [&str; 16] = [
     "/System/Library/Fonts/AppleSDGothicNeo.ttc",
 ];
 
-fn fallback_fonts() -> &'static [FontVec] {
-    static LOADED: OnceLock<Vec<FontVec>> = OnceLock::new();
-    LOADED.get_or_init(|| FALLBACK_FONTS.iter().filter_map(|path| FontVec::try_from_vec_and_index(std::fs::read(path).ok()?, 0).ok()).collect())
+fn fallback_font(c: char) -> Option<&'static FontVec> {
+    static LOADED: [OnceLock<Option<FontVec>>; FALLBACK_FONTS.len()] = [const { OnceLock::new() }; FALLBACK_FONTS.len()];
+    let mut fonts = FALLBACK_FONTS.iter().zip(&LOADED).filter_map(|(path, slot)| slot.get_or_init(|| FontVec::try_from_vec_and_index(std::fs::read(path).ok()?, 0).ok()).as_ref());
+    fonts.find(|font| font.glyph_id(c).0 != 0)
 }
 
 fn draw_glyph(font: &impl Font, c: char, size: f32, pen: f32, baseline: f32, width: usize, height: usize, pixels: &mut [u8]) -> f32 {
@@ -515,13 +565,13 @@ fn draw_glyph(font: &impl Font, c: char, size: f32, pen: f32, baseline: f32, wid
 
 fn default_font() -> Option<&'static FontArc> {
     static LOADED: OnceLock<Option<FontArc>> = OnceLock::new();
-    LOADED.get_or_init(|| FontArc::try_from_slice(FONT).ok()).as_ref()
+    LOADED.get_or_init(|| FontArc::try_from_slice(include_bytes!("../../../assets/Inter-Medium.ttf")).ok()).as_ref()
 }
 
-fn custom_font(path: &str) -> Option<FontArc> {
-    static LOADED: OnceLock<Mutex<HashMap<String, Option<FontArc>>>> = OnceLock::new();
-    let mut cache = LOADED.get_or_init(Default::default).lock().ok()?;
-    cache.entry(path.to_string()).or_insert_with(|| std::fs::read(path).ok().and_then(|bytes| FontVec::try_from_vec_and_index(bytes, 0).ok()).map(FontArc::new)).clone()
+fn custom_font(path: &str) -> Option<Arc<FontArc>> {
+    static FONTS: voidedit_fx::FileCache<FontArc> = voidedit_fx::FileCache::new();
+    let load = |path: &str| std::fs::read(path).ok().and_then(|bytes| FontVec::try_from_vec_and_index(bytes, 0).ok()).map(FontArc::new);
+    FONTS.get(path, |path| load(path).ok_or_else(|| "This font could not be read".to_string())).ok()
 }
 
 fn advance_of(font: &FontArc, c: char, size: f32) -> f32 {
@@ -529,25 +579,44 @@ fn advance_of(font: &FontArc, c: char, size: f32) -> f32 {
     if id.0 != 0 || c.is_whitespace() {
         return font.as_scaled(size).h_advance(id);
     }
-    fallback_fonts().iter().find(|other| other.glyph_id(c).0 != 0).map_or(size / 2.0, |other| other.as_scaled(size).h_advance(other.glyph_id(c)))
+    fallback_font(c).map_or(size / 2.0, |other| other.as_scaled(size).h_advance(other.glyph_id(c)))
+}
+
+fn widest(input: &[u8], reach: usize, output: &mut [u8]) {
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for index in 0..input.len() + reach {
+        if let Some(value) = input.get(index) {
+            while queue.back().is_some_and(|last| input[*last] <= *value) {
+                queue.pop_back();
+            }
+            queue.push_back(index);
+        }
+        if index >= reach {
+            let center = index - reach;
+            while queue.front().is_some_and(|first| first + reach < center) {
+                queue.pop_front();
+            }
+            if let Some(best) = queue.front() {
+                output[center] = output[center].max(input[*best]);
+            }
+        }
+    }
 }
 
 fn dilate(alpha: &[u8], width: usize, height: usize, radius: i64) -> Vec<u8> {
     let mut wide = vec![0u8; alpha.len()];
-    for py in 0..height as i64 {
-        for px in 0..width as i64 {
-            let mut best = 0u8;
-            for dy in -radius..=radius {
-                for dx in -radius..=radius {
-                    let (nx, ny) = (px + dx, py + dy);
-                    if dx * dx + dy * dy <= radius * radius && nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
-                        best = best.max(alpha[ny as usize * width + nx as usize]);
-                    }
-                }
+    wide.par_chunks_mut(width.max(1)).enumerate().for_each(|(row, line)| {
+        for dy in -radius..=radius {
+            let source = row as i64 + dy;
+            if source < 0 || source >= height as i64 {
+                continue;
             }
-            wide[py as usize * width + px as usize] = best;
+            let input = &alpha[source as usize * width..(source as usize + 1) * width];
+            if input.iter().any(|value| *value > 0) {
+                widest(input, ((radius * radius - dy * dy) as f64).sqrt() as usize, line);
+            }
         }
-    }
+    });
     wide
 }
 
@@ -579,7 +648,7 @@ pub fn text_image(text: &str, size: f32, color: [u8; 3], stroke: f32, background
 
 pub fn styled_text_image(text: &str, size: f32, color: [u8; 3], stroke: f32, background: bool, style: &TextStyle, seconds: f32) -> Option<Image> {
     let chosen = (!style.font.is_empty()).then(|| custom_font(&style.font)).flatten();
-    let font = chosen.as_ref().or_else(|| default_font())?;
+    let font = chosen.as_deref().or_else(|| default_font())?;
     let size = size.clamp(4.0, 800.0);
     let scaled = font.as_scaled(size);
     let upper;
@@ -612,7 +681,7 @@ pub fn styled_text_image(text: &str, size: f32, color: [u8; 3], stroke: f32, bac
             let line_y = baseline + lift;
             if font.glyph_id(c).0 != 0 || c.is_whitespace() {
                 pen += draw_glyph(font, c, size, pen, line_y, width, height, &mut pixels);
-            } else if let Some(other) = fallback_fonts().iter().find(|other| other.glyph_id(c).0 != 0) {
+            } else if let Some(other) = fallback_font(c) {
                 pen += draw_glyph(other, c, size, pen, line_y, width, height, &mut pixels);
             } else {
                 pen += size / 2.0;
@@ -735,12 +804,44 @@ pub fn greenscreen(source: &Image, settings: &KeySettings) -> Image {
     Image { width, height, pixels }
 }
 
-fn resolve(clip: &Clip, frame: f32, scale: f32, image: Option<Arc<Image>>) -> Option<Resolved> {
+#[derive(PartialEq)]
+struct TextKey {
+    text: String,
+    size: f32,
+    color: [u8; 3],
+    stroke: f32,
+    background: bool,
+    style: TextStyle,
+    seconds: f32,
+}
+
+fn clip_text(clip: &Clip, text: &str, seconds: f32) -> Option<Arc<Image>> {
+    const LIMIT: usize = 24;
+    static DRAWN: Mutex<Vec<(TextKey, Arc<Image>)>> = Mutex::new(Vec::new());
+    let seconds = if clip.text_style.wave == 0.0 { 0.0 } else { seconds };
+    let key = TextKey { text: text.to_string(), size: clip.text_size, color: clip.color, stroke: clip.text_stroke, background: clip.text_background, style: clip.text_style.clone(), seconds };
+    if let Some((_, image)) = DRAWN.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(other, _)| *other == key) {
+        return Some(image.clone());
+    }
+    let image = Arc::new(styled_text_image(text, clip.text_size, clip.color, clip.text_stroke, clip.text_background, &clip.text_style, seconds)?);
+    let mut drawn = DRAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if drawn.len() >= LIMIT {
+        drawn.remove(0);
+    }
+    drawn.push((key, image.clone()));
+    Some(image)
+}
+
+fn resolve(clip: &Clip, frame: f32, fps: u32, scale: f32, image: Option<Arc<Image>>) -> Option<Resolved> {
     let opacity = clip.opacity.at(frame).clamp(0.0, 100.0) / 100.0 * clip.fade(frame);
     let size = clip.scale.at(frame).max(0.0) / 100.0 * scale;
     if opacity <= 0.0 || size <= 0.0 {
         return None;
     }
+    let density = match &image {
+        Some(image) if clip.text.is_none() => image.width as f32 / clip.width.max(1.0),
+        _ => 1.0,
+    };
     let mut ops = Vec::new();
     let mut vignette = 0.0;
     let mut pixelate = 0.0;
@@ -760,8 +861,8 @@ fn resolve(clip: &Clip, frame: f32, scale: f32, image: Option<Arc<Image>>) -> Op
             Effect::Temperature { amount } => ops.push(Op::Warm(amount.at(frame) * 0.5)),
             Effect::Posterize { levels } => ops.push(Op::Posterize(levels.at(frame).max(2.0))),
             Effect::Vignette { amount } => vignette = amount.at(frame).clamp(0.0, 100.0) / 100.0,
-            Effect::Pixelate { size } => pixelate = size.at(frame).max(0.0),
-            Effect::Blur { radius: value } => radius = value.at(frame).max(0.0),
+            Effect::Pixelate { size } => pixelate = size.at(frame).max(0.0) * density,
+            Effect::Blur { radius: value } => radius = (value.at(frame).clamp(0.0, 64.0) * density).round(),
             Effect::FlipHorizontal => flip_x = !flip_x,
             Effect::FlipVertical => flip_y = !flip_y,
             Effect::ColorWheels { lift, gamma, gain } => ops.push(Op::Wheels(*lift, *gamma, *gain)),
@@ -786,7 +887,7 @@ fn resolve(clip: &Clip, frame: f32, scale: f32, image: Option<Arc<Image>>) -> Op
     }
     let mut image = match (image, radius as usize) {
         (Some(image), 0) => Some(image),
-        (Some(image), radius) => Some(Arc::new(blur(&image, radius.min(64)))),
+        (Some(image), radius) => Some(Arc::new(blur(&image, radius.min(image.width.max(image.height))))),
         (None, _) => None,
     };
     let mut lut = None;
@@ -804,7 +905,7 @@ fn resolve(clip: &Clip, frame: f32, scale: f32, image: Option<Arc<Image>>) -> Op
             }
             Effect::Glow { amount } => {
                 if let Some(current) = &image {
-                    image = Some(Arc::new(glow(current, amount.at(frame).clamp(0.0, 200.0) / 100.0)));
+                    image = Some(Arc::new(glow(current, amount.at(frame).clamp(0.0, 200.0) / 100.0, density)));
                 }
             }
             Effect::Emboss => {
@@ -825,14 +926,15 @@ fn resolve(clip: &Clip, frame: f32, scale: f32, image: Option<Arc<Image>>) -> Op
             }
             Effect::Library { id, values, .. } => {
                 let source = image.clone().unwrap_or_else(|| Arc::new(shape_image(clip)));
-                let input = voidedit_core::RgbaImage { width: source.width, height: source.height, pixels: source.pixels.clone() };
-                if let Some(result) = voidedit_fx::apply(id, values, frame, 30.0, 1, &input) {
-                    image = Some(Arc::new(Image { width: result.width, height: result.height, pixels: result.pixels }));
+                let shown = if clip.text.is_some() { 1.0 } else { source.width as f64 / clip.width.max(1.0) as f64 };
+                let moment = voidedit_fx::Moment { frame, fps: fps as f64, scale: shown };
+                if let Some(result) = voidedit_fx::apply(id, values, &moment, 1, &source) {
+                    image = Some(Arc::new(result));
                 }
             }
             Effect::MotionBlur { length } => {
                 if let Some(current) = &image {
-                    let radius = (length.at(frame).max(0.0) as usize).min(64);
+                    let radius = ((length.at(frame).clamp(0.0, 64.0) * density).round() as usize).min(current.width);
                     if radius > 0 && current.width > 0 {
                         let mut pixels = current.pixels.clone();
                         pixels.par_chunks_mut(current.width * 4).zip(current.pixels.par_chunks(current.width * 4)).for_each(|(out, input)| box_line(input, out, current.width, 4, radius));
@@ -857,7 +959,7 @@ fn resolve(clip: &Clip, frame: f32, scale: f32, image: Option<Arc<Image>>) -> Op
             Effect::Fisheye { amount } => warp.fisheye = amount.at(frame) / 100.0,
             Effect::Greenscreen { color, similarity, smoothness, spill, choke, feather, matte } => {
                 if let Some(current) = &image {
-                    let settings = KeySettings { color: *color, similarity: similarity.at(frame) / 100.0, smoothness: smoothness.at(frame) / 100.0, spill: spill.at(frame) / 100.0, choke: (choke.at(frame) * scale) as i64, feather: (feather.at(frame) * scale) as usize, matte: *matte };
+                    let settings = KeySettings { color: *color, similarity: similarity.at(frame) / 100.0, smoothness: smoothness.at(frame) / 100.0, spill: spill.at(frame) / 100.0, choke: (choke.at(frame) * density).round() as i64, feather: (feather.at(frame).max(0.0) * density).round() as usize, matte: *matte };
                     image = Some(Arc::new(greenscreen(current, &settings)));
                 }
             }
@@ -898,6 +1000,10 @@ fn resolve(clip: &Clip, frame: f32, scale: f32, image: Option<Arc<Image>>) -> Op
         _ => (clip.width, clip.height),
     };
     let (sin, cos) = (-clip.rotation.at(frame).to_radians()).sin_cos();
+    let mut mask = clip.mask.clone();
+    if mask.shape == MaskShape::Polygon && mask.smooth && mask.points.len() >= 3 {
+        mask.points = smooth_points(&mask.points);
+    }
     Some(Resolved {
         color: apply(&ops, clip.color.map(|channel| channel as f32)),
         image,
@@ -916,8 +1022,9 @@ fn resolve(clip: &Clip, frame: f32, scale: f32, image: Option<Arc<Image>>) -> Op
         flip_y,
         blend: clip.blend,
         noise,
+        seed: (frame * 16.0) as u32,
         key,
-        mask: clip.mask.clone(),
+        mask,
         wipe_x,
         wipe_y,
         lut,
@@ -947,18 +1054,13 @@ fn sample(layer: &Resolved, lx: f32, ly: f32) -> Option<([f32; 3], f32)> {
         u = (u / step_u).floor() * step_u;
         v = (v / step_v).floor() * step_v;
     }
-    let column = ((u * image.width as f32) as usize).min(image.width.saturating_sub(1));
-    let row = ((v * image.height as f32) as usize).min(image.height.saturating_sub(1));
-    let start = (row * image.width + column) * 4;
-    let pixel = image.pixels.get(start..start + 4)?;
-    let mut source = [pixel[0] as f32, pixel[1] as f32, pixel[2] as f32];
+    let sharp = layer.pixelate > 1.0;
+    let (mut source, mut alpha) = pick(image, u, v, sharp)?;
     if layer.warp.aberration != 0.0 {
-        let shift = (layer.warp.aberration * image.width as f32 / (layer.half_w * 2.0).max(1.0)) as i64;
-        let fetch = |offset: i64, channel: usize| image.pixels.get((row * image.width + (column as i64 + offset).clamp(0, image.width as i64 - 1) as usize) * 4 + channel).copied().unwrap_or(0) as f32;
-        source[0] = fetch(shift, 0);
-        source[2] = fetch(-shift, 2);
+        let shift = layer.warp.aberration / (layer.half_w * 2.0).max(1.0);
+        source[0] = pick(image, u + shift, v, sharp)?.0[0];
+        source[2] = pick(image, u - shift, v, sharp)?.0[2];
     }
-    let mut alpha = pixel[3] as f32 / 255.0;
     if let Some((key, tolerance, softness)) = layer.key {
         let distance = (0..3).map(|index| (source[index] - key[index]).powi(2)).sum::<f32>().sqrt();
         alpha *= ((distance - tolerance) / softness).clamp(0.0, 1.0);
@@ -1028,7 +1130,7 @@ fn draw(layer: &Resolved, px: f32, py: f32) -> Option<([f32; 3], f32)> {
         color = lut.apply(color);
     }
     if layer.noise > 0.0 {
-        let seed = (px as u32).wrapping_mul(73_856_093) ^ (py as u32).wrapping_mul(19_349_663) ^ (layer.x as u32).wrapping_mul(83_492_791);
+        let seed = (px as u32).wrapping_mul(73_856_093) ^ (py as u32).wrapping_mul(19_349_663) ^ layer.seed.wrapping_mul(83_492_791);
         let grain = (seed.wrapping_mul(seed | 1) >> 24) as f32 / 255.0 - 0.5;
         color = color.map(|channel| channel + grain * layer.noise * 2.55);
     }
@@ -1105,6 +1207,10 @@ pub fn upscale(source: &Frame, width: usize, height: usize, sharpen: f32, target
 }
 
 pub fn render_at(project: &Project, frame: u32, time: f32, scale: f32, target: &mut Frame, images: &dyn Fn(&str) -> Option<Arc<Image>>) {
+    compose(project, frame, time, scale, 1.0, target, images);
+}
+
+fn compose(project: &Project, frame: u32, time: f32, scale: f32, base: f32, target: &mut Frame, images: &dyn Fn(&str) -> Option<Arc<Image>>) {
     let scale = scale.clamp(0.05, 1.0);
     let width = ((project.width as f32 * scale) as usize).max(1);
     let height = ((project.height as f32 * scale) as usize).max(1);
@@ -1117,32 +1223,85 @@ pub fn render_at(project: &Project, frame: u32, time: f32, scale: f32, target: &
         let py = row as f32 + 0.5;
         for (column, pixel) in line.chunks_exact_mut(4).enumerate() {
             let px = column as f32 + 0.5;
-            let mut color = background;
+            let (mut color, mut covered) = (background, base);
             for layer in &layers {
                 if let Some((source, alpha)) = draw(layer, px, py) {
+                    let total = alpha + covered * (1.0 - alpha);
                     for index in 0..3 {
-                        let mixed = if layer.blend == Blend::Normal { source[index] } else { blend(layer.blend, color[index], source[index]) };
-                        color[index] += (mixed - color[index]) * alpha;
+                        let mixed = if layer.blend == Blend::Normal { source[index] } else { source[index] + (blend(layer.blend, color[index], source[index]) - source[index]) * covered };
+                        color[index] += (mixed - color[index]) * alpha / total;
                     }
+                    covered = total;
                 }
             }
             pixel[0] = color[0].clamp(0.0, 255.0) as u8;
             pixel[1] = color[1].clamp(0.0, 255.0) as u8;
             pixel[2] = color[2].clamp(0.0, 255.0) as u8;
-            pixel[3] = 255;
+            pixel[3] = (covered * 255.0 + 0.5) as u8;
         }
     });
 }
 
-pub fn layers(project: &Project, frame: u32, scale: f32, images: &dyn Fn(&str) -> Option<Arc<Image>>) -> Vec<Resolved> {
-    layers_at(project, frame, frame as f32, scale, images)
+pub fn mix_frames(out: &mut Frame, first: &Frame, second: &Frame, amount: f32) {
+    out.width = first.width;
+    out.height = first.height;
+    out.pixels.resize(first.pixels.len(), 255);
+    if second.pixels.len() != first.pixels.len() {
+        out.pixels.copy_from_slice(&first.pixels);
+        return;
+    }
+    let amount = (amount.clamp(0.0, 1.0) * 256.0) as u32;
+    out.pixels.par_chunks_mut(MIX_BYTES).zip(first.pixels.par_chunks(MIX_BYTES)).zip(second.pixels.par_chunks(MIX_BYTES)).for_each(|((out, first), second)| {
+        for ((pixel, from), to) in out.iter_mut().zip(first).zip(second) {
+            *pixel = ((*from as u32 * (256 - amount) + *to as u32 * amount) >> 8) as u8;
+        }
+    });
+}
+
+fn shrink(image: &Image, factor: usize) -> Image {
+    let (width, height) = (image.width.div_ceil(factor), image.height.div_ceil(factor));
+    let mut pixels = vec![0u8; width * height * 4];
+    pixels.par_chunks_exact_mut(width * 4).zip(image.pixels.par_chunks(image.width * 4 * factor)).for_each(|(out, rows)| {
+        for (column, pixel) in out.chunks_exact_mut(4).enumerate() {
+            let (mut color, mut alpha, mut count) = ([0u32; 3], 0u32, 0u32);
+            for row in rows.chunks_exact(image.width * 4) {
+                for source in row[column * factor * 4..((column + 1) * factor).min(image.width) * 4].chunks_exact(4) {
+                    let weight = source[3] as u32;
+                    for (total, value) in color.iter_mut().zip(source) {
+                        *total += *value as u32 * weight;
+                    }
+                    alpha += weight;
+                    count += 1;
+                }
+            }
+            if alpha > 0 {
+                for (value, total) in pixel.iter_mut().zip(color) {
+                    *value = ((total + alpha / 2) / alpha) as u8;
+                }
+                pixel[3] = ((alpha + count / 2) / count) as u8;
+            }
+        }
+    });
+    Image { width, height, pixels }
+}
+
+fn smooth(mut layer: Resolved) -> Resolved {
+    if let Some(image) = layer.image.as_ref().filter(|image| layer.pixelate <= 1.0 && image.pixels.len() == image.width * image.height * 4) {
+        let across = image.width as f32 / (layer.half_w * 2.0).max(1.0);
+        let down = image.height as f32 / (layer.half_h * 2.0).max(1.0);
+        let factor = (across.min(down) + 0.01).clamp(1.0, LARGEST_SHRINK) as usize;
+        if factor > 1 {
+            layer.image = Some(Arc::new(shrink(image, factor)));
+        }
+    }
+    layer
 }
 
 fn layers_at(project: &Project, frame: u32, time: f32, scale: f32, images: &dyn Fn(&str) -> Option<Arc<Image>>) -> Vec<Resolved> {
     let scale = scale.clamp(0.05, 1.0);
     let mut order: Vec<&Clip> = project.clips.iter().filter(|clip| wanted_frame(project, clip, frame)).collect();
     order.sort_by_key(|clip| clip.track);
-    let moved: Vec<std::borrow::Cow<Clip>> = order.into_iter().map(|clip| if clip.animations.is_empty() { std::borrow::Cow::Borrowed(clip) } else { std::borrow::Cow::Owned(clip.animated(time)) }).collect();
+    let moved: Vec<std::borrow::Cow<Clip>> = order.into_iter().map(|clip| clip.at_time(time, project.fps)).collect();
     let seconds = time / project.fps.max(1) as f32;
     moved
         .iter()
@@ -1150,13 +1309,13 @@ fn layers_at(project: &Project, frame: u32, time: f32, scale: f32, images: &dyn 
         .filter_map(|clip| {
             if let Some(inner) = &clip.nested {
                 let mut nested = Frame::default();
-                render_at(inner, frame - clip.start + clip.offset, time - clip.start as f32 + clip.offset as f32, scale, &mut nested, images);
+                compose(inner, clip.source_frame(frame as f64) as u32, clip.source_frame(time as f64) as f32, scale, 0.0, &mut nested, images);
                 let image = Arc::new(Image { width: nested.width, height: nested.height, pixels: nested.pixels });
-                return Some((clip, resolve(clip, time, scale, Some(image))?));
+                return Some((clip, resolve(clip, time, project.fps, scale, Some(image))?));
             }
             if let Some(path) = &clip.lottie {
-                let image = lottie::frame_image(path, time - clip.start as f32 + clip.offset as f32, scale)?;
-                return Some((clip, resolve(clip, time, scale, Some(image))?));
+                let image = lottie::frame_image(path, clip.source_frame(time as f64) as f32, scale)?;
+                return Some((clip, resolve(clip, time, project.fps, scale, Some(image))?));
             }
             let image = match (&clip.text, &clip.media) {
                 (Some(text), _) if clip.typewriter => {
@@ -1164,15 +1323,16 @@ fn layers_at(project: &Project, frame: u32, time: f32, scale: f32, images: &dyn 
                     let span = (clip.end - clip.start).max(1) as f32 * 0.7;
                     let shown = (((time - clip.start as f32) / span).clamp(0.0, 1.0) * length as f32).ceil() as usize;
                     let visible: String = text.chars().take(shown.max(1)).collect();
-                    Some(Arc::new(styled_text_image(&visible, clip.text_size, clip.color, clip.text_stroke, clip.text_background, &clip.text_style, seconds)?))
+                    Some(clip_text(clip, &visible, seconds)?)
                 }
-                (Some(text), _) => Some(Arc::new(styled_text_image(text, clip.text_size, clip.color, clip.text_stroke, clip.text_background, &clip.text_style, seconds)?)),
+                (Some(text), _) => Some(clip_text(clip, text, seconds)?),
                 (None, Some(path)) => Some(images(&voidedit_core::media_key(path, clip.media_seconds_at(time, project.fps)))?),
                 (None, None) => None,
             };
-            let main = resolve(clip, time, scale, image)?;
+            let main = resolve(clip, time, project.fps, scale, image)?;
             Some((clip, main))
         })
+        .map(|(clip, main)| (clip, smooth(main)))
         .flat_map(|(clip, main)| {
             let shadow = clip.effects.iter().find_map(|effect| match effect {
                 Effect::DropShadow { x, y, opacity } => Some(Resolved {
@@ -1193,6 +1353,7 @@ fn layers_at(project: &Project, frame: u32, time: f32, scale: f32, images: &dyn 
                     flip_y: main.flip_y,
                     blend: Blend::Normal,
                     noise: 0.0,
+                    seed: 0,
                     key: main.key,
                     mask: main.mask.clone(),
                     wipe_x: main.wipe_x,
@@ -1256,6 +1417,29 @@ mod tests {
     }
 
     #[test]
+    fn shrunk_pictures_show_the_average_and_not_single_pixels() {
+        let mut project = small();
+        let mut clip = project.new_media_clip("a", 0, Some((64, 64)), 1.0);
+        clip.scale = voidedit_core::Param::new(25.0);
+        project.clips.push(clip);
+        let pixels = (0..64 * 64).flat_map(|index| if (index + index / 64) % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
+        let image = Arc::new(Image { width: 64, height: 64, pixels });
+        let mut frame = Frame::default();
+        render(&project, 0, 1.0, &mut frame, &|_| Some(image.clone()));
+        assert!(frame.pixels.chunks_exact(4).all(|pixel| (126..=129).contains(&pixel[0])), "{:?}", &frame.pixels[..16]);
+    }
+
+    #[test]
+    fn mixing_frames_blends_by_amount_and_survives_a_size_change() {
+        let filled = |value: u8, width: usize| Frame { width, height: 1, pixels: vec![value; width * 4] };
+        let mut out = Frame::default();
+        mix_frames(&mut out, &filled(0, 4), &filled(200, 4), 0.5);
+        assert_eq!((out.width, out.pixels[0]), (4, 100));
+        mix_frames(&mut out, &filled(10, 2), &filled(200, 4), 0.5);
+        assert_eq!((out.width, out.pixels.len(), out.pixels[0]), (2, 8, 10));
+    }
+
+    #[test]
     fn higher_track_wins() {
         let mut project = small();
         let mut bottom = project.new_clip(Shape::Solid, 0);
@@ -1293,6 +1477,7 @@ mod tests {
         let text = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
         let lut = Lut::parse(text).unwrap();
         assert_eq!(lut.apply([255.0, 0.0, 0.0]), [255.0, 0.0, 0.0]);
+        assert_eq!(lut.apply([127.5, 63.75, 255.0]).map(|value| (value * 4.0).round() / 4.0), [127.5, 63.75, 255.0]);
         assert!(Lut::parse("LUT_3D_SIZE 2\n0 0 0").is_none());
     }
 
@@ -1311,6 +1496,97 @@ mod tests {
         project.clips.push(clip);
         project.nest(0);
         assert_eq!(first(&project), [50, 60, 70]);
+    }
+
+    #[test]
+    fn nested_clips_show_what_is_behind_them() {
+        let mut project = small();
+        let mut behind = project.new_clip(Shape::Solid, 0);
+        (behind.track, behind.color) = (1, [10, 200, 30]);
+        let mut half = project.new_clip(Shape::Solid, 0);
+        (half.track, half.color) = (2, [210, 0, 30]);
+        half.opacity = voidedit_core::Param::new(50.0);
+        project.clips = vec![behind, half];
+        let flat = first(&project);
+        project.nest(1);
+        let nested = first(&project);
+        assert!(flat.iter().zip(nested).all(|(a, b)| a.abs_diff(b) <= 1), "{flat:?} {nested:?}");
+        Arc::make_mut(project.clips[1].nested.as_mut().unwrap()).clips.clear();
+        assert_eq!(first(&project), [10, 200, 30]);
+    }
+
+    #[test]
+    fn nested_clips_play_at_their_own_speed() {
+        let mut project = small();
+        let mut clip = project.new_clip(Shape::Solid, 0);
+        clip.x = voidedit_core::Param::new(8.0);
+        clip.opacity.set_key(0, 0.0);
+        clip.opacity.set_key(20, 100.0);
+        clip.color = [200, 200, 200];
+        project.clips.push(clip);
+        project.nest(0);
+        let shade = |project: &Project, at: u32| {
+            let mut frame = Frame::default();
+            render(project, at, 1.0, &mut frame, &|_| None);
+            frame.pixels[0]
+        };
+        let normal = shade(&project, 10);
+        project.clips[0].speed = 2.0;
+        assert_eq!(shade(&project, 5), normal);
+    }
+
+    #[test]
+    fn smaller_previews_blur_as_much_as_the_export() {
+        let edge = |size: usize| {
+            let mut project = Project { width: 64, height: 64, ..Project::default() };
+            let mut clip = project.new_media_clip("a", 0, Some((64, 64)), 1.0);
+            clip.effects.push(Effect::Blur { radius: voidedit_core::Param::new(8.0) });
+            project.clips.push(clip);
+            let pixels = (0..size * size).flat_map(|index| if index % size < size / 2 { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
+            let image = Arc::new(Image { width: size, height: size, pixels });
+            let mut frame = Frame::default();
+            render_final(&project, 0, 1.0, &mut frame, &|_| Some(image.clone()));
+            frame.pixels[(32 * 64 + 26) * 4]
+        };
+        assert!(edge(64).abs_diff(edge(32)) < 16, "{} {}", edge(64), edge(32));
+    }
+
+    #[test]
+    fn polygon_masks_feather_their_edge() {
+        let square = voidedit_core::Mask { shape: MaskShape::Polygon, points: vec![[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]], smooth: false, feather: 0.2, ..Default::default() };
+        assert_eq!((mask_alpha(&square, 0.5, 0.5), mask_alpha(&square, 0.05, 0.5)), (1.0, 0.0));
+        assert!((mask_alpha(&square, 0.2, 0.5) - 0.5).abs() < 0.01);
+        let hard = voidedit_core::Mask { feather: 0.0, invert: true, ..square };
+        assert_eq!((mask_alpha(&hard, 0.21, 0.5), mask_alpha(&hard, 0.19, 0.5)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn dilating_matches_a_full_search() {
+        let (width, height, radius) = (23usize, 17usize, 5i64);
+        let alpha: Vec<u8> = (0..width * height).map(|index| if (index * 7919) % 31 == 0 { (index % 255) as u8 + 1 } else { 0 }).collect();
+        let result = dilate(&alpha, width, height, radius);
+        for (index, value) in result.iter().enumerate() {
+            let (px, py) = ((index % width) as i64, (index / width) as i64);
+            let mut best = 0;
+            for (other, amount) in alpha.iter().enumerate() {
+                let (dx, dy) = ((other % width) as i64 - px, (other / width) as i64 - py);
+                if dx * dx + dy * dy <= radius * radius {
+                    best = best.max(*amount);
+                }
+            }
+            assert_eq!(*value, best, "{px} {py}");
+        }
+    }
+
+    #[test]
+    fn enlarged_pictures_blend_between_pixels() {
+        let image = Image { width: 2, height: 1, pixels: vec![0, 0, 0, 255, 200, 200, 200, 255] };
+        assert_eq!(pick(&image, 0.5, 0.5, false).unwrap().0[0], 100.0);
+        assert_eq!(pick(&image, 0.25, 0.5, false).unwrap().0[0], 0.0);
+        assert_eq!(pick(&image, 0.5, 0.5, true).unwrap().0[0], 200.0);
+        let faded = Image { width: 2, height: 1, pixels: vec![255, 0, 0, 255, 0, 255, 0, 0] };
+        let (color, alpha) = pick(&faded, 0.5, 0.5, false).unwrap();
+        assert_eq!((color, alpha), ([255.0, 0.0, 0.0], 0.5));
     }
 
     #[test]

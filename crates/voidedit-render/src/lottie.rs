@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tiny_skia::{BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient, Shader, SpreadMode, Stroke, Transform};
@@ -10,6 +10,7 @@ use crate::{styled_text_image, Image};
 
 const MAX_DEPTH: u32 = 12;
 const KAPPA: f32 = 0.552_284_8;
+const MAX_PACKAGED_FILE: u64 = 256 * 1024 * 1024;
 
 enum Asset {
     Comp(Vec<Value>),
@@ -96,10 +97,10 @@ fn read_source(path: &str) -> Result<(String, HashMap<String, Vec<u8>>), String>
     let mut json = None;
     let mut files = HashMap::new();
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
+        let entry = archive.by_index(index).map_err(|error| error.to_string())?;
         let name = entry.name().to_string();
         let mut data = Vec::new();
-        entry.read_to_end(&mut data).map_err(|error| error.to_string())?;
+        entry.take(MAX_PACKAGED_FILE).read_to_end(&mut data).map_err(|error| error.to_string())?;
         if name.ends_with(".json") && name.contains("animations/") && json.is_none() {
             json = String::from_utf8(data).ok();
         } else if let Some(file) = Path::new(&name).file_name() {
@@ -140,16 +141,8 @@ fn parse(path: &str) -> Result<Animation, String> {
 }
 
 pub fn load(path: &str) -> Result<Arc<Animation>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Animation>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(found) = cache.lock().ok().and_then(|cache| cache.get(path).cloned()) {
-        return Ok(found);
-    }
-    let animation = Arc::new(parse(path)?);
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(path.to_string(), animation.clone());
-    }
-    Ok(animation)
+    static ANIMATIONS: voidedit_fx::FileCache<Animation> = voidedit_fx::FileCache::new();
+    ANIMATIONS.get(path, parse)
 }
 
 fn bezier_ease(key: &Value, x: f32) -> f32 {
@@ -681,15 +674,19 @@ impl Animation {
         time >= start && time < end && layer.get("hd").and_then(Value::as_bool) != Some(true)
     }
 
+    fn local_time(layer: &Value, time: f32) -> f32 {
+        let start = layer.get("st").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let stretch = layer.get("sr").and_then(Value::as_f64).unwrap_or(1.0).max(0.001) as f32;
+        (time - start) / stretch
+    }
+
     fn layers_into(&self, layers: &[Value], time: f32, base: Transform, target: &mut Pixmap, depth: u32) {
         let (width, height) = (target.width(), target.height());
         for (index, layer) in layers.iter().enumerate().rev() {
             if layer.get("td").and_then(Value::as_i64).unwrap_or(0) != 0 || !Self::layer_visible(layer, time) {
                 continue;
             }
-            let start = layer.get("st").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-            let stretch = layer.get("sr").and_then(Value::as_f64).unwrap_or(1.0).max(0.001) as f32;
-            let local = (time - start) / stretch;
+            let local = Self::local_time(layer, time);
             let matrix = base.pre_concat(world(layers, layer, local, 0));
             let (_, opacity) = transform_of(layer.get("ks"), local);
             let Some(mut content) = Pixmap::new(width, height) else { continue };
@@ -698,8 +695,7 @@ impl Animation {
             if let Some(mode) = layer.get("tt").and_then(Value::as_i64).filter(|mode| *mode != 0) {
                 let source = layer.get("tp").and_then(Value::as_i64).and_then(|id| layers.iter().find(|item| item.get("ind").and_then(Value::as_i64) == Some(id))).or_else(|| index.checked_sub(1).and_then(|previous| layers.get(previous)));
                 if let (Some(source), Some(mut matte)) = (source, Pixmap::new(width, height)) {
-                    let source_start = source.get("st").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                    let source_time = time - source_start;
+                    let source_time = Self::local_time(source, time);
                     let source_matrix = base.pre_concat(world(layers, source, source_time, 0));
                     if Self::layer_visible(source, time) {
                         self.content(source, source_time, source_matrix, &mut matte, depth);
@@ -751,23 +747,29 @@ pub fn warnings(path: &str) -> Vec<String> {
     }
 }
 
+const DRAWN_LIMIT: usize = 8;
+
 pub fn frame_image(path: &str, frame: f32, scale: f32) -> Option<Arc<Image>> {
-    type Last = Option<(String, u32, u32, Arc<Image>)>;
-    static LAST: Mutex<Last> = Mutex::new(None);
+    type Drawn = (Arc<Animation>, (u32, u32), Arc<Image>);
+    static DRAWN: Mutex<Vec<Drawn>> = Mutex::new(Vec::new());
+    let animation = load(path).ok()?;
     let key = (frame.to_bits(), scale.to_bits());
-    if let Some((name, a, b, image)) = LAST.lock().ok()?.as_ref() {
-        if name == path && (*a, *b) == key {
-            return Some(image.clone());
-        }
+    let known = |drawn: &Drawn| drawn.1 == key && Arc::ptr_eq(&drawn.0, &animation);
+    if let Some(drawn) = DRAWN.lock().ok()?.iter().find(|drawn| known(drawn)) {
+        return Some(drawn.2.clone());
     }
-    let start = load(path).ok()?.start;
-    let from_engine = voidedit_fx::lottie::engine(path).ok().and_then(|engine| engine.render(frame + start, scale)).map(|image| Image { width: image.width, height: image.height, pixels: image.pixels });
+    let start = animation.start;
+    let from_engine = voidedit_fx::lottie::engine(path).ok().and_then(|engine| engine.render(frame + start, scale));
     let image = Arc::new(match from_engine {
         Some(image) => image,
-        None => load(path).ok()?.render(frame, scale)?,
+        None => animation.render(frame, scale)?,
     });
-    if let Ok(mut last) = LAST.lock() {
-        *last = Some((path.to_string(), key.0, key.1, image.clone()));
+    if let Ok(mut drawn) = DRAWN.lock() {
+        drawn.retain(|other| !Arc::ptr_eq(&other.0, &animation));
+        if drawn.len() >= DRAWN_LIMIT {
+            drawn.remove(0);
+        }
+        drawn.push((animation, key, image.clone()));
     }
     Some(image)
 }

@@ -5,11 +5,12 @@ struct Parser<'a> {
     at: usize,
     value: f32,
     frame: f32,
+    seconds: f32,
     depth: u32,
 }
 
-pub fn evaluate(text: &str, value: f32, frame: f32) -> Option<f32> {
-    let mut parser = Parser { text: text.as_bytes(), at: 0, value, frame, depth: 0 };
+pub fn evaluate(text: &str, value: f32, frame: f32, fps: u32) -> Option<f32> {
+    let mut parser = Parser { text: text.as_bytes(), at: 0, value, frame, seconds: frame / fps.max(1) as f32, depth: 0 };
     let result = parser.sum()?;
     parser.skip();
     (parser.at == parser.text.len() && result.is_finite()).then_some(result)
@@ -94,7 +95,7 @@ impl Parser<'_> {
             return match name {
                 "value" => Some(self.value),
                 "frame" => Some(self.frame),
-                "time" => Some(self.frame / 30.0),
+                "time" => Some(self.seconds),
                 "pi" => Some(std::f32::consts::PI),
                 _ => None,
             };
@@ -112,7 +113,7 @@ impl Parser<'_> {
             ("min", Some(other)) => Some(first.min(other)),
             ("max", Some(other)) => Some(first.max(other)),
             ("wiggle", Some(amount)) => {
-                let t = self.frame / 30.0 * first;
+                let t = self.seconds * first;
                 Some(self.value + ((t * 1.3).sin() + (t * 2.7 + 1.1).sin() + (t * 4.1 + 2.3).sin()) / 3.0 * amount)
             }
             _ => None,
@@ -126,15 +127,15 @@ mod tests {
 
     #[test]
     fn math_and_variables_work() {
-        assert_eq!(evaluate("value + 2 * 3", 4.0, 0.0), Some(10.0));
-        assert_eq!(evaluate("max(frame, 2) - (1)", 0.0, 5.0), Some(4.0));
-        assert_eq!(evaluate("-value", 3.0, 0.0), Some(-3.0));
+        assert_eq!(evaluate("value + 2 * 3", 4.0, 0.0, 30), Some(10.0));
+        assert_eq!(evaluate("max(frame, 2) - (1)", 0.0, 5.0, 30), Some(4.0));
+        assert_eq!(evaluate("-value", 3.0, 0.0, 30), Some(-3.0));
     }
 
     #[test]
     fn bad_input_is_refused_not_crashing() {
         for text in ["", "1 +", "nope", "sin(", "1 / 0", "((((", &"(".repeat(5000), &"-".repeat(5000)] {
-            assert_eq!(evaluate(text, 1.0, 1.0), None, "{}", &text[..text.len().min(8)]);
+            assert_eq!(evaluate(text, 1.0, 1.0, 30), None, "{}", &text[..text.len().min(8)]);
         }
     }
 }

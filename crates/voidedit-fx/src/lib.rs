@@ -1,12 +1,52 @@
 pub mod lottie;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use effectcraft_effects::{all, default_value, find, Buf, EffectCtx, EffectEnv, Params};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use voidedit_core::{LibValue, Param};
+
+type Stamp = Option<(std::time::SystemTime, u64)>;
+
+pub struct FileCache<T> {
+    files: Mutex<Vec<(String, Stamp, Result<Arc<T>, String>)>>,
+}
+
+impl<T> FileCache<T> {
+    const LIMIT: usize = 16;
+
+    pub const fn new() -> Self {
+        Self { files: Mutex::new(Vec::new()) }
+    }
+
+    pub fn get(&self, path: &str, load: impl FnOnce(&str) -> Result<T, String>) -> Result<Arc<T>, String> {
+        let stamp: Stamp = std::fs::metadata(path).ok().and_then(|data| Some((data.modified().ok()?, data.len())));
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = files.iter().position(|(name, _, _)| name == path) {
+            let entry = files.remove(index);
+            if entry.1 == stamp {
+                let found = entry.2.clone();
+                files.push(entry);
+                return found;
+            }
+        }
+        let loaded = load(path).map(Arc::new);
+        if files.len() >= Self::LIMIT {
+            files.drain(..1);
+        }
+        files.push((path.to_string(), stamp, loaded.clone()));
+        loaded
+    }
+}
+
+impl<T> Default for FileCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub struct FxInfo {
     pub id: &'static str,
@@ -28,8 +68,9 @@ pub struct ParamInfo {
     pub kind: ParamKind,
 }
 
-pub fn list() -> Vec<FxInfo> {
-    all().into_iter().map(|spec| FxInfo { id: spec.id, name: spec.name, category: spec.category }).collect()
+pub fn list() -> &'static [FxInfo] {
+    static EFFECTS: OnceLock<Vec<FxInfo>> = OnceLock::new();
+    EFFECTS.get_or_init(|| all().into_iter().map(|spec| FxInfo { id: spec.id, name: spec.name, category: spec.category }).collect())
 }
 
 pub fn params(id: &str) -> Vec<ParamInfo> {
@@ -70,13 +111,21 @@ pub fn defaults(id: &str, size: [f64; 2]) -> BTreeMap<String, LibValue> {
     values
 }
 
-pub fn apply(id: &str, values: &BTreeMap<String, LibValue>, frame: f32, fps: f64, seed: u32, image: &voidedit_core::RgbaImage) -> Option<voidedit_core::RgbaImage> {
+pub struct Moment {
+    pub frame: f32,
+    pub fps: f64,
+    pub scale: f64,
+}
+
+pub fn apply(id: &str, values: &BTreeMap<String, LibValue>, moment: &Moment, seed: u32, image: &voidedit_core::RgbaImage) -> Option<voidedit_core::RgbaImage> {
+    let Moment { frame, fps, scale } = *moment;
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let spec = find(id)?;
     let (width, height) = (image.width as u32, image.height as u32);
     if width == 0 || height == 0 {
         return None;
     }
-    let size = [width as f64, height as f64];
+    let size = [width as f64 / scale, height as f64 / scale];
     let mut map: HashMap<String, Value> = spec.params.iter().map(|param| (param.id.to_string(), default_value(param, size))).collect();
     for (key, value) in values {
         let converted = match value {
@@ -92,7 +141,7 @@ pub fn apply(id: &str, values: &BTreeMap<String, LibValue>, frame: f32, fps: f64
     let time = frame as f64 / fps.max(1.0);
     let env = EffectEnv { comp_time: time, frame_rate: fps, ..EffectEnv::default() };
     let context = EffectCtx { params: &parameters, time, layer_size: size, seed, adjustment: false, env };
-    let input = Buf { img: Image::from_rgba8(width, height, &image.pixels), offset: [0.0, 0.0], scale: 1.0 };
+    let input = Buf { img: Image::from_rgba8(width, height, &image.pixels), offset: [0.0, 0.0], scale };
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.render)(&context, input))).ok()?;
     let mut result = Image::new(width, height);
     let (dx, dy) = (output.offset[0].round() as i64, output.offset[1].round() as i64);
@@ -116,9 +165,9 @@ mod tests {
         let mut unchanged = Vec::new();
         let effects = list();
         assert!(effects.len() >= 300);
-        for info in &effects {
+        for info in effects {
             let values = defaults(info.id, [32.0, 32.0]);
-            match apply(info.id, &values, 5.0, 30.0, 1, &image) {
+            match apply(info.id, &values, &Moment { frame: 5.0, fps: 30.0, scale: 1.0 }, 1, &image) {
                 None => failed.push(info.id),
                 Some(result) if result.pixels == Image::from_rgba8(32, 32, &image.pixels).to_rgba8() => unchanged.push(info.category),
                 Some(_) => {}
@@ -134,6 +183,21 @@ mod tests {
     }
 
     #[test]
+    fn changed_files_are_read_again() {
+        let path = std::env::temp_dir().join(format!("voidedit-cache-{}", std::process::id()));
+        let name = path.to_string_lossy().into_owned();
+        let cache: FileCache<String> = FileCache::new();
+        let read = |path: &str| std::fs::read_to_string(path).map_err(|error| error.to_string());
+        assert!(cache.get(&name, read).is_err());
+        std::fs::write(&path, "one").unwrap();
+        assert_eq!(*cache.get(&name, read).unwrap(), "one");
+        assert_eq!(*cache.get(&name, |_| Err("read twice".into())).unwrap(), "one");
+        std::fs::write(&path, "three").unwrap();
+        assert_eq!(*cache.get(&name, read).unwrap(), "three");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn gaussian_blur_changes_pixels() {
         let mut pixels = vec![0u8; 32 * 32 * 4];
         for pixel in pixels.chunks_exact_mut(4) {
@@ -144,7 +208,7 @@ mod tests {
         let id = list().into_iter().find(|info| info.name.contains("Gaussian")).map(|info| info.id).unwrap();
         let mut values = defaults(id, [32.0, 32.0]);
         values.insert("blurriness".into(), LibValue::Number(Param::new(6.0)));
-        let result = apply(id, &values, 0.0, 30.0, 1, &image).unwrap();
+        let result = apply(id, &values, &Moment { frame: 0.0, fps: 30.0, scale: 1.0 }, 1, &image).unwrap();
         assert_ne!(result.pixels, image.pixels);
     }
 }

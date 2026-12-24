@@ -1,20 +1,26 @@
 use egui_phosphor::regular as ph;
 mod home;
-mod widgets;
+mod placement;
+mod session;
 mod settings;
+#[cfg(test)]
+mod tests;
+mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use placement::Placement;
+use session::{CaptionJob, Loader, Thumbs, TrackJob, Waves};
 use settings::Settings;
 use voidedit_core::{AnimKind, Animation, Curve, Trigger, timecode, Clip, Ease, Effect, History, MaskShape, Param, Project, Shape, TrackKind, BLENDS, EFFECT_NAMES, LOOKS, TRANSITIONS};
-use voidedit_export::{audio_clips, export_with, ExportFormat, ExportOptions, ExportRate, ExportSpeed, Progress};
-use voidedit_media::{decode_now, mono_samples, track_point, waveform, Audio, FrameWant, Frames, Library};
-use voidedit_render::{render, Frame};
+use voidedit_export::{estimate, export_with, ExportFormat, ExportOptions, ExportRate, ExportSpeed, Progress, CANCELLED};
+use voidedit_media::{Audio, FrameWant, Frames, Library};
+use voidedit_render::{mix_frames, render, Frame};
 
 pub(crate) const TOP_BAR_HEIGHT: f32 = 36.0;
 const SNAP_PIXELS: f32 = 8.0;
@@ -27,6 +33,7 @@ const RULER_HEIGHT: f32 = 44.0;
 const TRACK_HEIGHT: f32 = 64.0;
 const AUTOSAVE_SECONDS: f32 = 2.0;
 const WAVEFORM_POINTS: usize = 800;
+const SIDE_RANGE: std::ops::RangeInclusive<u32> = 16..=8192;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
@@ -43,35 +50,25 @@ enum LeftTab {
     Filters,
 }
 
-#[derive(Clone, Copy)]
-enum Drag {
-    Move { grab: f32 },
+#[derive(Clone, Copy, PartialEq)]
+enum DragMode {
+    Move,
     TrimStart,
     TrimEnd,
 }
 
+struct Drag {
+    mode: DragMode,
+    grab: f32,
+    lead: usize,
+    clips: Vec<(usize, Clip)>,
+}
+
 #[derive(Clone, Copy)]
 enum Gizmo {
-    Move,
+    Move { x: f32, y: f32 },
     Scale { distance: f32, scale: f32 },
     MaskPoint(usize),
-}
-
-#[derive(Default)]
-struct CaptionJob {
-    message: String,
-    segments: Option<Result<Vec<voidedit_speech::Segment>, String>>,
-    start: f64,
-    offset: f64,
-}
-
-struct TrackJob {
-    points: Arc<Mutex<Vec<(u32, (i64, i64))>>>,
-    done: Arc<std::sync::atomic::AtomicBool>,
-    target: usize,
-    source_clip: usize,
-    origin: (f32, f32),
-    start: (i64, i64),
 }
 
 struct ExportJob {
@@ -86,23 +83,31 @@ pub fn wants_backdrop() -> bool {
 
 pub struct App {
     project: Project,
+    seen: Project,
     committed: Project,
+    revision: u64,
+    committed_revision: u64,
+    saved_revision: u64,
+    audio_revision: u64,
     history: History,
     path: Option<PathBuf>,
+    auto_size: bool,
     frame: u32,
+    clock: u32,
     playing: bool,
     last_tick: Instant,
     last_autosave: Instant,
     remainder: f32,
     selected: Option<usize>,
     also_selected: Vec<usize>,
-    clipboard: Option<Clip>,
+    clipboard: Option<Project>,
     tool: Tool,
     left: LeftTab,
     dragging_media: Option<String>,
     timeline_rect: Option<(Rect, Vec<usize>)>,
     scroll_y: f32,
     snap_line: Option<u32>,
+    scrubbing: bool,
     menu_clip: Option<usize>,
     menu_opened: Instant,
     show_media: bool,
@@ -110,7 +115,6 @@ pub struct App {
     show_strip: bool,
     show_inspector: bool,
     bin: usize,
-    saved_project: Option<Project>,
     blur_current: Frame,
     blur_next: Frame,
     blur_index: Option<u32>,
@@ -135,10 +139,12 @@ pub struct App {
     theme_name: String,
     system_accent: Option<[u8; 3]>,
     drawing_mask: bool,
-    captioning: Option<Arc<Mutex<CaptionJob>>>,
+    captioning: Option<CaptionJob>,
     gizmo: Option<Gizmo>,
-    gizmo_raw: (f32, f32),
-    thumbs: Arc<Mutex<HashMap<String, egui::ColorImage>>>,
+    loader: Loader,
+    requested: HashSet<String>,
+    effect_files: Option<Vec<PathBuf>>,
+    thumbs: Thumbs,
     thumb_textures: HashMap<String, egui::TextureHandle>,
     picking_track: bool,
     picking_key: bool,
@@ -146,23 +152,23 @@ pub struct App {
     tracking: Option<TrackJob>,
     track_target: usize,
     show_mixer: bool,
-    drag: Option<(usize, Drag)>,
+    drag: Option<Drag>,
     zoom: f32,
     scroll: f32,
     search: String,
     preview: Frame,
     texture: Option<egui::TextureHandle>,
-    rendered: Option<(u32, Project, f32, u64)>,
+    rendered: Option<(u32, u64, f32, u64)>,
     library: Library,
     frames: Frames,
     audio: Audio,
     audio_playing: bool,
-    audio_project: Option<Project>,
     meter: f32,
-    waves: Arc<Mutex<HashMap<String, Option<Vec<f32>>>>>,
+    waves: Waves,
     status: String,
     update_status: Arc<Mutex<String>>,
     settings: Settings,
+    settings_changed: bool,
     show_settings: bool,
     show_shortcuts: bool,
     show_export: bool,
@@ -187,11 +193,20 @@ impl App {
         let repaint = ctx.clone();
         let frames = Frames::new(library.clone(), Box::new(move || repaint.request_repaint()));
         let audio = Audio::new(library.clone());
-        let project = Project::default();
         let settings = Settings::load();
-        let mut app = Self {
+        let project = Project { motion_blur: settings.motion_blur.clone(), ..Project::default() };
+        let (waves, thumbs) = (Waves::default(), Thumbs::default());
+        let loader = Loader::new(library.clone(), waves.clone(), thumbs.clone(), ctx.clone());
+        let app = Self {
+            seen: project.clone(),
             committed: project.clone(),
             project,
+            revision: 1,
+            committed_revision: 1,
+            saved_revision: 1,
+            audio_revision: 0,
+            auto_size: false,
+            clock: 0,
             history: History::default(),
             path: None,
             frame: 0,
@@ -208,14 +223,17 @@ impl App {
             timeline_rect: None,
             scroll_y: 0.0,
             snap_line: None,
+            scrubbing: false,
             menu_clip: None,
             menu_opened: Instant::now(),
             system_accent: settings::system_accent(),
             drawing_mask: false,
             captioning: None,
             gizmo: None,
-            gizmo_raw: (0.0, 0.0),
-            thumbs: Arc::default(),
+            loader,
+            requested: HashSet::new(),
+            effect_files: None,
+            thumbs,
             thumb_textures: HashMap::new(),
             picking_track: false,
             picking_key: false,
@@ -234,19 +252,18 @@ impl App {
             frames,
             audio,
             audio_playing: false,
-            audio_project: None,
             meter: 0.0,
-            waves: Arc::default(),
+            waves,
             status: String::new(),
             update_status,
             settings,
+            settings_changed: false,
             show_settings: false,
             show_media: true,
             show_toolbox: false,
             show_strip: true,
             show_inspector: true,
             bin: 0,
-            saved_project: None,
             blur_current: Frame::default(),
             blur_next: Frame::default(),
             blur_index: None,
@@ -275,57 +292,8 @@ impl App {
             job: None,
             context: ctx.clone(),
         };
-        app.project.motion_blur = app.settings.motion_blur.clone();
-        app.committed = app.project.clone();
         app.apply_style();
         app
-    }
-
-    fn start_tracking(&mut self, source_clip: usize, point: (i64, i64)) {
-        let Some(clip) = self.project.clips.get(source_clip) else { return };
-        let Some(path) = clip.media.clone() else { return };
-        let fps = self.project.fps;
-        let first = (self.frame.saturating_sub(clip.start) + clip.offset).max(clip.offset);
-        let last = clip.end - clip.start + clip.offset;
-        let target = self.track_target.min(self.project.clips.len().saturating_sub(1));
-        let Some(follower) = self.project.clips.get(target) else { return };
-        let origin = (follower.x.at(self.frame as f32), follower.y.at(self.frame as f32));
-        let points = Arc::new(Mutex::new(Vec::new()));
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (library, shared, finished, repaint) = (self.library.clone(), points.clone(), done.clone(), self.context.clone());
-        let _ = std::thread::Builder::new().name("tracking".into()).spawn(move || {
-            let _ = track_point(&library, &path, fps, first, last, point, |frame, found| {
-                if let Ok(mut list) = shared.lock() {
-                    list.push((frame, found));
-                }
-                repaint.request_repaint();
-                true
-            });
-            finished.store(true, Ordering::Relaxed);
-            repaint.request_repaint();
-        });
-        self.tracking = Some(TrackJob { points, done, target, source_clip, origin, start: point });
-        self.status = "Tracking".into();
-    }
-
-    fn finish_tracking(&mut self) {
-        let Some(job) = &self.tracking else { return };
-        if !job.done.load(Ordering::Relaxed) {
-            return;
-        }
-        let points = job.points.lock().map(|list| list.clone()).unwrap_or_default();
-        let (target, source_clip, origin, start) = (job.target, job.source_clip, job.origin, job.start);
-        self.tracking = None;
-        let Some(source) = self.project.clips.get(source_clip).cloned() else { return };
-        let ratio_x = source.scale.at(self.frame as f32) / 100.0;
-        if let Some(follower) = self.project.clips.get_mut(target) {
-            for (media_frame, point) in &points {
-                let frame = media_frame + source.start - source.offset;
-                follower.x.set_key(frame, origin.0 + (point.0 - start.0) as f32 * ratio_x);
-                follower.y.set_key(frame, origin.1 + (point.1 - start.1) as f32 * ratio_x);
-            }
-        }
-        self.status = format!("Tracked {} frames", points.len());
     }
 
     fn accent(&self) -> Color32 {
@@ -350,57 +318,6 @@ impl App {
     pub(crate) fn glass(&self, amount: f32) -> Color32 {
         let shade = self.shade(amount);
         Color32::from_rgba_unmultiplied(shade.r(), shade.g(), shade.b(), self.card_alpha())
-    }
-
-    fn restart(&mut self, ctx: &egui::Context) {
-        self.settings.save();
-        if self.path.is_some() && !self.show_home {
-            self.save(false);
-        }
-        if let Ok(executable) = std::env::current_exe() {
-            let mut command = std::process::Command::new(executable);
-            if let Some(path) = self.path.as_ref().filter(|_| !self.show_home) {
-                command.arg(path);
-            }
-            if command.spawn().is_ok() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-    }
-
-    fn import_lottie(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Lottie animation", &["json", "lottie"]).pick_file() else { return };
-        let text = path.to_string_lossy().into_owned();
-        match voidedit_render::lottie::load(&text) {
-            Ok(animation) => {
-                let frames = ((animation.end - animation.start).ceil() as u32).max(1);
-                let mut project = Project { width: animation.width & !1, height: animation.height & !1, fps: (animation.fps.round() as u32).clamp(1, 240), duration: frames, ..Project::default() };
-                let mut clip = project.new_clip(Shape::Solid, 0);
-                clip.name = path.file_stem().map_or_else(|| "Animation".to_string(), |stem| stem.to_string_lossy().into_owned());
-                let lottie_path = text.clone();
-                clip.lottie = Some(text);
-                clip.width = project.width as f32;
-                clip.height = project.height as f32;
-                clip.end = frames;
-                project.clips.push(clip);
-                project.motion_blur = self.settings.motion_blur.clone();
-                self.project = project;
-                self.committed = self.project.clone();
-                self.history = History::default();
-                self.path = None;
-                self.selected = None;
-                self.frame = 0;
-                self.show_home = false;
-                let notes = voidedit_render::lottie::warnings(&lottie_path);
-                self.status = if notes.is_empty() { "Animation imported".to_string() } else { format!("Imported with {} notes: {}", notes.len(), notes.join(", ")) };
-            }
-            Err(error) => self.status = format!("Could not import: {error}"),
-        }
-    }
-
-    fn settings_accent(&self) -> Color32 {
-        let [r, g, b] = self.settings.accent;
-        Color32::from_rgb(r, g, b)
     }
 
     fn shade(&self, amount: f32) -> Color32 {
@@ -603,270 +520,12 @@ impl App {
         });
     }
 
-    fn undo(&mut self) {
-        if self.history.undo(&mut self.project) {
-            self.committed = self.project.clone();
-            self.selected = None;
-        }
-    }
-
-    fn redo(&mut self) {
-        if self.history.redo(&mut self.project) {
-            self.committed = self.project.clone();
-            self.selected = None;
-        }
-    }
-
-    fn new_project(&mut self) {
-        self.project = Project::default();
-        self.committed = self.project.clone();
-        self.history = History::default();
-        self.project.motion_blur = self.settings.motion_blur.clone();
-        self.committed = self.project.clone();
-        self.path = None;
-        self.saved_project = Some(self.project.clone());
-        self.selected = None;
-        self.frame = 0;
-    }
-
-    fn open(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Void Edit project", &["voidedit"]).pick_file() {
-            self.open_path(path);
-        }
-    }
-
-    pub fn open_path(&mut self, path: PathBuf) {
-        if !path.extension().is_some_and(|extension| extension == "voidedit") {
-            self.open_media_as_project(path);
-            return;
-        }
-        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Project::from_json(&t).map_err(|e| e.to_string())) {
-            Ok(project) => {
-                self.project = project;
-                self.committed = self.project.clone();
-                self.history = History::default();
-                self.project.motion_blur = self.settings.motion_blur.clone();
-                self.committed = self.project.clone();
-                self.projects.record(&path, &self.project, true);
-                self.saved_project = Some(self.project.clone());
-                self.path = Some(path);
-                self.show_home = false;
-                self.selected = None;
-                self.frame = 0;
-                for file in self.project.media.clone() {
-                    self.add_media(file);
-                }
-            }
-            Err(error) => self.status = format!("Could not open the project: {error}"),
-        }
-    }
-
-    fn open_media_as_project(&mut self, media: PathBuf) {
-        let project_path = media.with_extension("voidedit");
-        if project_path.is_file() {
-            self.open_path(project_path);
-            return;
-        }
-        if !media.is_file() {
-            self.status = "This file could not be opened".into();
-            return;
-        }
-        let file = media.to_string_lossy().into_owned();
-        self.new_project();
-        self.add_media(file.clone());
-        self.insert_media(&file);
-        if self.project.clips.is_empty() {
-            return;
-        }
-        self.committed = self.project.clone();
-        self.show_home = false;
-        self.selected = None;
-        match self.write_project(&project_path) {
-            Ok(()) => {
-                self.projects.record(&project_path, &self.project, true);
-                self.saved_project = Some(self.project.clone());
-                self.path = Some(project_path);
-                self.save_thumbnail();
-            }
-            Err(error) => self.status = format!("Could not save the project: {error}"),
-        }
-    }
-
-    fn write_project(&self, path: &std::path::Path) -> Result<(), String> {
-        let temporary = path.with_extension("voidedit.tmp");
-        let text = self.project.to_json().map_err(|e| e.to_string())?;
-        std::fs::write(&temporary, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&temporary, path).map_err(|e| e.to_string())
-    }
-
-    fn save(&mut self, choose: bool) {
-        let path = match (&self.path, choose) {
-            (Some(path), false) => Some(path.clone()),
-            _ => rfd::FileDialog::new().add_filter("Void Edit project", &["voidedit"]).set_file_name("Untitled.voidedit").save_file(),
-        };
-        let Some(path) = path else { return };
-        match self.write_project(&path) {
-            Ok(()) => {
-                self.status = "Saved".into();
-                self.projects.record(&path, &self.project, false);
-                self.path = Some(path);
-                self.save_thumbnail();
-            }
-            Err(error) => self.status = format!("Could not save: {error}"),
-        }
-    }
-
-    fn autosave(&mut self) {
-        if self.saved_project.as_ref() == Some(&self.project) {
-            self.last_autosave = Instant::now();
-            return;
-        }
-        if self.last_autosave.elapsed().as_secs_f32() < AUTOSAVE_SECONDS || self.project.clips.is_empty() {
-            return;
-        }
-        if self.context.input(|input| input.pointer.any_down()) {
-            return;
-        }
-        self.save_now();
-    }
-
-    pub fn save_now(&mut self) {
-        self.last_autosave = Instant::now();
-        if self.project.clips.is_empty() && self.path.is_none() {
-            return;
-        }
-        if self.path.is_none() {
-            self.path = home::new_project_path("Untitled");
-        }
-        let Some(path) = self.path.clone() else { return };
-        match self.write_project(&path) {
-            Ok(()) => {
-                self.projects.record(&path, &self.project, false);
-                self.saved_project = Some(self.project.clone());
-            }
-            Err(error) => self.status = format!("Could not auto save: {error}"),
-        }
-    }
-
     fn import(&mut self) {
         if let Some(files) = rfd::FileDialog::new().pick_files() {
             for file in files {
                 self.add_media(file.to_string_lossy().into_owned());
             }
         }
-    }
-
-    fn generate_captions(&mut self) {
-        if self.captioning.is_some() {
-            return;
-        }
-        let Some(clip) = self.selected.and_then(|index| self.project.clips.get(index)) else {
-            self.status = "Select a video or audio clip first".into();
-            return;
-        };
-        let Some(path) = clip.media.clone() else {
-            self.status = "Select a video or audio clip first".into();
-            return;
-        };
-        let Some(base) = Settings::folder() else { return };
-        let fps = self.project.fps.max(1) as f64;
-        let job = Arc::new(Mutex::new(CaptionJob { start: clip.start as f64 / fps, offset: clip.offset as f64 / fps, ..CaptionJob::default() }));
-        let (shared, library, repaint) = (job.clone(), self.library.clone(), self.context.clone());
-        let language = self.settings.caption_language.clone();
-        let spawned = std::thread::Builder::new().name("captions".into()).spawn(move || {
-            let say = |text: &str| {
-                if let Ok(mut state) = shared.lock() {
-                    state.message = text.to_string();
-                }
-                repaint.request_repaint();
-            };
-            let folder = voidedit_speech::model_folder(&base);
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                voidedit_speech::ensure_model(&folder, |text| {
-                    say(text);
-                    true
-                })?;
-                say("Reading the audio");
-                let samples = mono_samples(&library, &path, voidedit_speech::SAMPLE_RATE as u32).ok_or("This clip has no audio")?;
-                say("Listening for speech");
-                voidedit_speech::transcribe(&folder, &samples, &language, |amount| {
-                    say(&format!("Listening for speech: {:.0}%", amount * 100.0));
-                    true
-                })
-            }))
-            .unwrap_or_else(|_| Err("Caption generation stopped unexpectedly".into()));
-            if let Ok(mut state) = shared.lock() {
-                state.segments = Some(outcome);
-            }
-            repaint.request_repaint();
-        });
-        if spawned.is_ok() {
-            self.captioning = Some(job);
-        }
-    }
-
-    fn finish_captions(&mut self) {
-        let Some(job) = &self.captioning else { return };
-        let Ok(mut state) = job.lock() else { return };
-        self.status = state.message.clone();
-        let Some(result) = state.segments.take() else { return };
-        let (start, offset) = (state.start, state.offset);
-        drop(state);
-        self.captioning = None;
-        match result {
-            Ok(segments) => {
-                let mut count = 0;
-                for segment in segments.iter().filter(|segment| segment.end > offset) {
-                    self.project.add_spoken_caption(start + (segment.start - offset).max(0.0), start + segment.end - offset, &segment.text);
-                    count += 1;
-                }
-                self.status = format!("Added captions from {count} spoken parts");
-            }
-            Err(error) => self.status = format!("Could not make captions: {error}"),
-        }
-    }
-
-    fn import_captions(&mut self) {
-        let Some(file) = rfd::FileDialog::new().add_filter("Captions", &["srt"]).pick_file() else { return };
-        match std::fs::read_to_string(&file) {
-            Ok(text) => {
-                let added = self.project.import_srt(&text);
-                self.status = format!("Added {added} captions");
-            }
-            Err(error) => self.status = format!("Could not read the captions: {error}"),
-        }
-    }
-
-    fn add_media(&mut self, file: String) {
-        if !self.project.media.contains(&file) {
-            self.project.media.push(file.clone());
-        }
-        let library = self.library.clone();
-        let waves = self.waves.clone();
-        let thumbs = self.thumbs.clone();
-        let repaint = self.context.clone();
-        let _ = std::thread::Builder::new().name("waveform".into()).spawn(move || {
-            let peaks = waveform(&library, &file, WAVEFORM_POINTS);
-            if let Ok(mut waves) = waves.lock() {
-                waves.insert(file.clone(), peaks);
-            }
-            let want = FrameWant { path: file.clone(), seconds: 0.5, scale: 0.1 };
-            if let Some(image) = decode_now(&library, &want).filter(|image| image.width > 1) {
-                let height = 42usize;
-                let width = (image.width * height / image.height.max(1)).max(1);
-                let mut pixels = Vec::with_capacity(width * height * 4);
-                for y in 0..height {
-                    for x in 0..width {
-                        let start = (y * image.height / height * image.width + x * image.width / width) * 4;
-                        pixels.extend_from_slice(&image.pixels[start..start + 4]);
-                    }
-                }
-                if let Ok(mut thumbs) = thumbs.lock() {
-                    thumbs.insert(file, egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels));
-                }
-            }
-            repaint.request_repaint();
-        });
     }
 
     fn finish_media_drag(&mut self, ctx: &egui::Context) {
@@ -887,83 +546,17 @@ impl App {
         }
         let frame = (((position.x - rect.left() - HEADER_WIDTH) / self.zoom + self.scroll).max(0.0)) as u32;
         let row = ((position.y - rect.top() - RULER_HEIGHT + self.scroll_y) / TRACK_HEIGHT).max(0.0) as usize;
-        let previous = self.frame;
-        self.frame = frame;
-        self.insert_media(&file);
-        self.frame = previous;
-        if let (Some(track), Some(clip)) = (order.get(row).copied(), self.selected.and_then(|index| self.project.clips.get_mut(index))) {
-            if self.project.tracks.get(track).map(|data| data.kind) == self.project.tracks.get(clip.track).map(|data| data.kind) {
-                clip.track = track;
-            }
-        }
-    }
-
-    fn insert_media(&mut self, file: &str) {
-        match self.library.details(file) {
-            Some(details) => {
-                let size = details.has_video.then_some((details.width, details.height));
-                if let Some((width, height)) = size.filter(|size| size.0 > 0 && size.1 > 0 && !self.project.clips.iter().any(|clip| clip.media.is_some())) {
-                    self.project.width = (width & !1).max(2);
-                    self.project.height = (height & !1).max(2);
-                }
-                let clip = self.project.new_media_clip(file, self.frame, size, details.seconds);
-                self.push_clip(clip);
-            }
-            None => self.status = "This file could not be opened".into(),
-        }
-    }
-
-    fn push_clip(&mut self, clip: Clip) {
-        self.project.duration = self.project.duration.max(clip.end + self.project.fps);
-        self.project.clips.push(clip);
-        self.selected = Some(self.project.clips.len() - 1);
+        self.insert_media(&file, frame, order.get(row).copied());
     }
 
     fn add_clip(&mut self, shape: Shape) {
         let clip = self.project.new_clip(shape, self.frame);
-        self.push_clip(clip);
+        self.push_clip(clip, None);
     }
 
     fn add_text(&mut self) {
         let clip = self.project.new_text(self.frame);
-        self.push_clip(clip);
-    }
-
-    fn delete_selected(&mut self, ripple: bool) {
-        let mut indices = std::mem::take(&mut self.also_selected);
-        indices.extend(self.selected.take());
-        indices.sort_unstable();
-        indices.dedup();
-        for index in indices.into_iter().rev() {
-            if ripple {
-                self.project.ripple_delete(index);
-            } else if index < self.project.clips.len() {
-                self.project.clips.remove(index);
-            }
-        }
-    }
-
-    fn copy(&mut self) {
-        self.clipboard = self.selected.and_then(|index| self.project.clips.get(index)).cloned();
-    }
-
-    fn paste(&mut self) {
-        if let Some(mut clip) = self.clipboard.clone() {
-            let length = clip.end - clip.start;
-            clip.start = self.frame;
-            clip.end = self.frame + length;
-            self.push_clip(clip);
-        }
-    }
-
-    fn split_at_playhead(&mut self) {
-        let frame = self.frame;
-        for index in 0..self.project.clips.len() {
-            let clip = &self.project.clips[index];
-            if frame > clip.start && frame < clip.end {
-                self.project.split(index, frame);
-            }
-        }
+        self.push_clip(clip, None);
     }
 
     fn toggle_marker(&mut self) {
@@ -1011,9 +604,6 @@ impl App {
         let revealed = path.to_string_lossy().into_owned();
         let spawned = std::thread::Builder::new().name("export".into()).spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| export_with(&project, &library, &path, options, &shared))).unwrap_or_else(|_| Err("the export stopped unexpectedly".into()));
-            if shared.cancel.load(Ordering::Relaxed) && path.is_file() {
-                let _ = std::fs::remove_file(&path);
-            }
             if options.open_folder && outcome.is_ok() {
                 home::reveal(&revealed);
             }
@@ -1027,12 +617,16 @@ impl App {
         }
     }
 
-    fn input(&mut self, ctx: &egui::Context) {
-        for file in ctx.input(|i| i.raw.dropped_files.clone()) {
+    fn take_dropped_files(&mut self, ctx: &egui::Context) {
+        for file in ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files)) {
             if let Some(path) = file.path {
-                self.add_media(path.to_string_lossy().into_owned());
+                self.drop_file(path);
             }
         }
+    }
+
+    fn input(&mut self, ctx: &egui::Context) {
+        self.take_dropped_files(ctx);
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -1053,15 +647,22 @@ impl App {
         if chord(&self.settings, "Split (Ctrl)") {
             self.split_at_playhead();
         }
-        if chord(&self.settings, "Copy (Ctrl)") {
+        let system = |settings: &Settings, action: &str, key: egui::Key, matches: fn(&egui::Event) -> bool| settings.key(action) == Some(key) && ctx.input(|i| i.events.iter().any(matches));
+        if chord(&self.settings, "Copy (Ctrl)") || system(&self.settings, "Copy (Ctrl)", egui::Key::C, |event| matches!(event, egui::Event::Copy)) {
             self.copy();
         }
-        if chord(&self.settings, "Paste (Ctrl)") {
+        if chord(&self.settings, "Paste (Ctrl)") || system(&self.settings, "Paste (Ctrl)", egui::Key::V, |event| matches!(event, egui::Event::Paste(_))) {
             self.paste();
+        }
+        if ctx.input(|i| i.events.contains(&egui::Event::Cut)) {
+            if ctx.input(|i| i.modifiers.command) {
+                self.cut();
+            } else {
+                self.delete_selected(true);
+            }
         }
         if chord(&self.settings, "Duplicate (Ctrl)") {
-            self.copy();
-            self.paste();
+            self.duplicate();
         }
         if chord(&self.settings, "Import (Ctrl)") {
             self.import();
@@ -1071,7 +672,7 @@ impl App {
         }
         let bound = |settings: &Settings, action: &str| settings.key(action).is_some_and(|key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)));
         if bound(&self.settings, "Play or pause") {
-            self.playing = !self.playing;
+            self.set_playing(!self.playing);
         }
         if shift(egui::Key::Delete) {
             self.delete_selected(true);
@@ -1104,46 +705,6 @@ impl App {
         }
         if bound(&self.settings, "Go to start") {
             self.frame = 0;
-        }
-    }
-
-    fn tick(&mut self, ctx: &egui::Context) {
-        let now = Instant::now();
-        let elapsed = (now - self.last_tick).as_secs_f32();
-        self.last_tick = now;
-        if !self.playing {
-            self.remainder = 0.0;
-            return;
-        }
-        self.remainder += elapsed * self.project.fps as f32;
-        let whole = self.remainder as u32;
-        self.remainder -= whole as f32;
-        self.frame += whole;
-        let end = self.project.end_frame().max(1).min(self.project.duration);
-        if self.frame >= end {
-            self.frame = 0;
-            self.playing = false;
-        }
-        ctx.request_repaint();
-    }
-
-    fn sync_audio(&mut self, ctx: &egui::Context) {
-        if self.audio_project.as_ref() != Some(&self.project) {
-            self.audio.set_clips(audio_clips(&self.project), self.project.master_fx.clone());
-            self.audio_project = Some(self.project.clone());
-        }
-        if self.playing != self.audio_playing {
-            self.audio_playing = self.playing;
-            if self.playing {
-                self.audio.play(self.frame as f64 / self.project.fps as f64);
-            } else {
-                self.audio.stop();
-            }
-        }
-        let peak = self.audio.peak();
-        self.meter = peak.max(self.meter * 0.9).clamp(0.0, 1.0);
-        if self.meter > 0.005 {
-            ctx.request_repaint();
         }
     }
 
@@ -1184,9 +745,10 @@ impl App {
                     }
                 });
                 ui.menu_button("Edit", |ui| {
-                    let items: [(&str, fn(&mut App)); 7] = [
+                    let items: [(&str, fn(&mut App)); 8] = [
                         ("Undo", App::undo),
                         ("Redo", App::redo),
+                        ("Cut", App::cut),
                         ("Copy", App::copy),
                         ("Paste", App::paste),
                         ("Delete", |app| app.delete_selected(false)),
@@ -1214,9 +776,8 @@ impl App {
                 });
                 ui.menu_button("Compose", |ui| {
                     if ui.add_enabled(self.selected.is_some(), egui::Button::new("Nest Selected Clip")).clicked() {
-                        if let Some(index) = self.selected.take() {
-                            self.project.nest(index);
-                            self.selected = Some(self.project.clips.len() - 1);
+                        if let Some(index) = self.selected {
+                            self.nest_clip(index);
                         }
                         ui.close();
                     }
@@ -1261,19 +822,23 @@ impl App {
                     ui.separator();
                     for (label, width, height) in [("16:9 Landscape 1080p", 1920, 1080), ("9:16 Vertical 1080p", 1080, 1920), ("1:1 Square", 1080, 1080), ("4:5 Portrait", 1080, 1350), ("4K Landscape", 3840, 2160)] {
                         if ui.button(label).clicked() {
-                            self.project.set_aspect(width, height);
+                            self.resize_project(width, height);
                             ui.close();
                         }
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Size");
-                        ui.add(egui::DragValue::new(&mut self.project.width).range(16..=7680));
-                        ui.add(egui::DragValue::new(&mut self.project.height).range(16..=4320));
+                        let width = settled(ui, "menu-width", self.project.width, SIDE_RANGE, "");
+                        let height = settled(ui, "menu-height", self.project.height, SIDE_RANGE, "");
+                        self.resize_project(width, height);
                     });
                     ui.horizontal(|ui| {
                         ui.label("Frame rate");
-                        ui.add(egui::DragValue::new(&mut self.project.fps).range(1..=240));
+                        let fps = settled(ui, "menu-fps", self.project.fps, 1..=240, " fps");
+                        if fps != self.project.fps {
+                            self.change_fps(fps);
+                        }
                     });
                     ui.horizontal(|ui| {
                         ui.label("Background");
@@ -1284,7 +849,8 @@ impl App {
                     ui.checkbox(&mut self.show_mixer, "Audio mixer");
                     if ui.button("Fit timeline").clicked() {
                         self.scroll = 0.0;
-                        self.zoom = (1100.0 / self.project.end_frame().max(30) as f32).clamp(0.2, 60.0);
+                        let room = self.timeline_rect.as_ref().map_or(1100.0, |(rect, _)| rect.width() - HEADER_WIDTH);
+                        self.zoom = (room / self.project.end_frame().max(30) as f32).clamp(0.2, 60.0);
                         ui.close();
                     }
                     if ui.button("Keyboard shortcuts").clicked() {
@@ -1320,7 +886,7 @@ impl App {
                     self.studio_tab = 2;
                 }
                 let name = self.path.as_ref().and_then(|p| p.file_name()).map_or("Untitled".to_string(), |n| n.to_string_lossy().into_owned());
-                let changed = self.project != self.committed;
+                let changed = self.saved_revision != self.revision;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.window_buttons(ui);
                     ui.spacing_mut().item_spacing.x = 3.0;
@@ -1468,7 +1034,7 @@ impl App {
         }
         self.show_settings = open;
         if changed {
-            self.settings.save();
+            self.settings_changed = true;
             self.apply_style();
         }
         let mut show_mixer = self.show_mixer;
@@ -1517,26 +1083,23 @@ impl App {
                             }
                         }
                         let factor = if self.options.format == ExportFormat::Mp4 { self.options.upscale.max(1) } else { 1 };
-                        let (width, height) = (self.project.width as f32 * self.options.scale, self.project.height as f32 * self.options.scale);
+                        let side = |length: u32| ((length as f32 * self.options.scale) as u32 * factor) & !1;
+                        let (width, height) = (side(self.project.width), side(self.project.height));
                         widgets::setting(ui, "Output size", |ui| {
-                            ui.label(RichText::new(format!("{} x {}, {} fps", (width as u32 * factor) & !1, (height as u32 * factor) & !1, self.project.fps)).weak());
+                            ui.label(RichText::new(format!("{width} x {height}")).weak());
                         });
-                        if self.options.format == ExportFormat::Mp4 {
-                            widgets::setting(ui, "Frame rate", |ui| {
-                                let shown = if self.options.fps == 0 { format!("Project ({} fps)", self.project.fps) } else { format!("{} fps", self.options.fps) };
-                                egui::ComboBox::from_id_salt("export-fps").width(130.0).selected_text(shown).show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.options.fps, 0, format!("Project ({} fps)", self.project.fps));
-                                    for fps in [24u32, 25, 30, 50, 60, 120].into_iter().filter(|fps| *fps < self.project.fps) {
-                                        ui.selectable_value(&mut self.options.fps, fps, format!("{fps} fps"));
-                                    }
-                                });
+                        widgets::setting(ui, "Frame rate", |ui| {
+                            let shown = if self.options.fps == 0 { format!("Project ({} fps)", self.project.fps) } else { format!("{} fps", self.options.fps) };
+                            egui::ComboBox::from_id_salt("export-fps").width(130.0).selected_text(shown).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.options.fps, 0, format!("Project ({} fps)", self.project.fps));
+                                for fps in [24u32, 25, 30, 50, 60, 120].into_iter().filter(|fps| *fps < self.project.fps) {
+                                    ui.selectable_value(&mut self.options.fps, fps, format!("{fps} fps"));
+                                }
                             });
-                            let rate = if self.options.fps == 0 { self.project.fps } else { self.options.fps.min(self.project.fps) };
-                            let frames = self.project.end_frame() as u64 * rate as u64 / self.project.fps.max(1) as u64;
-                            ui.label(RichText::new(format!("{frames} frames to export")).small().weak());
-                            if rate > 60 {
-                                ui.label(RichText::new("Above 60 fps exports take much longer, and most videos do not have that many real frames").small().color(Color32::from_rgb(240, 180, 80)));
-                            }
+                        });
+                        let rate = if self.options.fps == 0 { self.project.fps } else { self.options.fps.min(self.project.fps) };
+                        if rate > 60 {
+                            ui.label(RichText::new("Above 60 fps exports take much longer, and most videos do not have that many real frames").small().color(Color32::from_rgb(240, 180, 80)));
                         }
                         widgets::setting(ui, "Motion blur", |ui| {
                             ui.checkbox(&mut self.project.motion_blur.enabled, "");
@@ -1595,26 +1158,33 @@ impl App {
                             });
                         }
                     });
-                    widgets::section(ui, "Range", |ui| {
-                        let end = self.project.end_frame().max(1);
-                        widgets::setting(ui, "Export only part", |ui| {
-                            let mut part = self.options.last_frame != 0;
-                            if ui.checkbox(&mut part, "").changed() {
-                                self.options.first_frame = 0;
-                                self.options.last_frame = if part { end } else { 0 };
-                            }
-                        });
-                        if self.options.last_frame != 0 {
-                            widgets::setting(ui, "From and to frame", |ui| {
-                                ui.add(egui::DragValue::new(&mut self.options.last_frame).range(1..=end));
-                                ui.add(egui::DragValue::new(&mut self.options.first_frame).range(0..=end - 1));
-                                if ui.button("From playhead").clicked() {
-                                    self.options.first_frame = self.frame.min(end - 1);
-                                }
-                            });
+                }
+                widgets::section(ui, "Range", |ui| {
+                    let end = self.project.end_frame().max(1);
+                    widgets::setting(ui, "Export only part", |ui| {
+                        let mut part = self.options.last_frame != 0;
+                        if ui.checkbox(&mut part, "").changed() {
+                            self.options.first_frame = 0;
+                            self.options.last_frame = if part { end } else { 0 };
                         }
                     });
-                }
+                    if self.options.last_frame != 0 {
+                        widgets::setting(ui, "From and to frame", |ui| {
+                            ui.add(egui::DragValue::new(&mut self.options.last_frame).range(1..=end));
+                            let last = self.options.last_frame;
+                            ui.add(egui::DragValue::new(&mut self.options.first_frame).range(0..=last - 1));
+                            if ui.button("From playhead").clicked() {
+                                self.options.first_frame = self.frame.min(last - 1);
+                            }
+                        });
+                    }
+                });
+                let expected = estimate(&self.project, &self.options);
+                ui.label(RichText::new(match expected.bytes {
+                    Some(bytes) if self.options.format == ExportFormat::Mp4 => format!("{} frames, around {}, busy footage needs more", expected.frames, home::size_text(bytes)),
+                    Some(bytes) => format!("Around {}", home::size_text(bytes)),
+                    None => format!("{} pictures", expected.frames),
+                }).small().weak());
                 widgets::section(ui, "After export", |ui| {
                     widgets::setting(ui, "Show the file in its folder", |ui| {
                         ui.checkbox(&mut self.options.open_folder, "");
@@ -1656,7 +1226,6 @@ impl App {
         });
         self.show_shortcuts = show_shortcuts;
         let mut finished = None;
-        let mut cancelled = false;
         if let Some(job) = &self.job {
             let (done, total) = (job.progress.done.load(Ordering::Relaxed), job.progress.total.load(Ordering::Relaxed).max(1));
             let elapsed = job.started.elapsed().as_secs_f32();
@@ -1667,9 +1236,9 @@ impl App {
                 let clock = |seconds: f32| format!("{}:{:02}", seconds as u32 / 60, seconds as u32 % 60);
                 let left = if done > 0 { clock(total.saturating_sub(done) as f32 / rate.max(0.001)) } else { "working it out".to_string() };
                 ui.label(RichText::new(format!("Elapsed {}, time left {left}", clock(elapsed))).weak());
-                if ui.button("Cancel").clicked() {
+                let stopping = job.progress.cancel.load(Ordering::Relaxed);
+                if ui.add_enabled(!stopping, egui::Button::new(if stopping { "Cancelling" } else { "Cancel" })).clicked() {
                     job.progress.cancel.store(true, Ordering::Relaxed);
-                    cancelled = true;
                 }
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1677,13 +1246,11 @@ impl App {
                 finished = slot.take();
             }
         }
-        if cancelled {
-            self.job = None;
-            self.status = "Export cancelled".into();
-        } else if let Some(result) = finished {
+        if let Some(result) = finished {
             self.job = None;
             self.status = match result {
                 Ok(()) => "Export finished".into(),
+                Err(error) if error == CANCELLED => "Export cancelled".into(),
                 Err(error) => format!("Export failed: {error}"),
             };
         }
@@ -1884,7 +1451,9 @@ impl App {
                 Some(path)
             });
             match written {
-                Some(path) => self.insert_media(&path.to_string_lossy()),
+                Some(path) => {
+                    self.insert_media(&path.to_string_lossy(), self.frame, None);
+                }
                 None => self.status = "Could not create that sound".to_string(),
             }
         }
@@ -1901,6 +1470,7 @@ impl App {
             for (tab, icon, label) in [(LeftTab::Effects, ph::SPARKLE, "Effects"), (LeftTab::Transitions, ph::ARROWS_LEFT_RIGHT, "Transitions"), (LeftTab::Text, ph::TEXT_T, "Titles"), (LeftTab::Filters, ph::SWATCHES, "Filters"), (LeftTab::Captions, ph::SUBTITLES, "Captions")] {
                 if widgets::stacked(ui, icon, label, !self.show_media && self.left == tab, accent).clicked() {
                     self.left = tab;
+                    self.effect_files = None;
                     self.show_media = false;
                     self.show_toolbox = true;
                 }
@@ -1926,8 +1496,10 @@ impl App {
         ui.label(RichText::new("Mixer").strong());
         ui.add_space(4.0);
         let audio: Vec<usize> = (0..self.project.tracks.len()).filter(|index| self.project.tracks[*index].kind == TrackKind::Audio).collect();
+        let frame = self.frame;
         ui.horizontal_top(|ui| {
             for (position, track) in audio.iter().copied().enumerate() {
+                let sounding = self.project.clips.iter().any(|clip| clip.track == track && !clip.muted && (clip.start..clip.end).contains(&frame));
                 ui.vertical(|ui| {
                     ui.set_width(52.0);
                     ui.label(RichText::new(format!("A{}", position + 1)).small());
@@ -1938,7 +1510,7 @@ impl App {
                     let size = Vec2::new(14.0, (ui.available_height() - 4.0).max(20.0));
                     let (bar, painter) = ui.allocate_painter(size, Sense::hover());
                     painter.rect_filled(bar.rect, 1.0_f32, Color32::from_gray(14));
-                    let level = if muted { 0.0 } else { self.meter };
+                    let level = if muted || !sounding { 0.0 } else { self.meter };
                     let height = bar.rect.height();
                     for (from, to, color) in [(0.0, 0.7, Color32::from_rgb(60, 190, 90)), (0.7, 0.9, Color32::from_rgb(235, 205, 60)), (0.9, 1.0, Color32::from_rgb(230, 60, 50))] {
                         if level > from {
@@ -2132,7 +1704,7 @@ impl App {
             });
         });
         if let Some(file) = add {
-            self.insert_media(&file);
+            self.insert_media(&file, self.frame, None);
         }
         if let Some(file) = remove {
             self.project.media.retain(|item| item != &file);
@@ -2151,7 +1723,7 @@ impl App {
                 param.toggle_key(frame);
             }
             ui.add_sized([86.0, 18.0], egui::Label::new(label));
-            let mut value = param.at(frame as f32);
+            let mut value = param.keyed(frame as f32);
             if ui.add(egui::DragValue::new(&mut value).speed(speed).max_decimals(1)).changed() {
                 param.set(frame, value);
             }
@@ -2218,7 +1790,7 @@ impl App {
                 clip.end = self.frame + ((seconds * self.project.fps as f32).ceil() as u32).max(1);
                 let fit = (self.project.width as f32 / clip.width.max(1.0)).min(self.project.height as f32 / clip.height.max(1.0));
                 clip.scale = Param::new(fit * 100.0);
-                self.push_clip(clip);
+                self.push_clip(clip, None);
             }
             Err(error) => self.status = format!("Could not use that effect: {error}"),
         }
@@ -2230,31 +1802,34 @@ impl App {
             if ui.button(format!("{}  Import", ph::DOWNLOAD_SIMPLE)).on_hover_text("Void Edit effects, Lottie animations and .cube looks").clicked() {
                 if let Some(files) = rfd::FileDialog::new().add_filter("Effects", &["voideffect", "json", "lottie", "cube"]).pick_files() {
                     if let Some(folder) = Self::custom_folder() {
-                        for file in files {
-                            if let Some(name) = file.file_name() {
-                                let _ = std::fs::copy(&file, folder.join(name));
-                            }
+                        let copied = files.iter().filter(|file| store_effect(file, &folder)).count();
+                        if copied < files.len() {
+                            self.status = format!("Could not import {} files", files.len() - copied);
                         }
                     }
+                    self.effect_files = None;
                 }
             }
             let clip = self.selected.and_then(|index| self.project.clips.get(index));
             if ui.add_enabled(clip.is_some(), egui::Button::new(format!("{}  Save from clip", ph::FLOPPY_DISK))).on_hover_text("Save this clip's effects and animations as your own effect").clicked() {
                 if let (Some(clip), Some(folder)) = (clip, Self::custom_folder()) {
                     let custom = CustomEffect { effects: clip.effects.clone(), animations: clip.animations.clone() };
-                    let name: String = clip.name.chars().filter(|c| c.is_alphanumeric() || " -_".contains(*c)).collect();
-                    if let Ok(text) = serde_json::to_string_pretty(&custom) {
-                        let _ = std::fs::write(folder.join(format!("{}.voideffect", if name.trim().is_empty() { "Effect" } else { name.trim() })), text);
-                    }
+                    let path = home::unique_path(&folder, &home::clean_name(&clip.name).unwrap_or_else(|| "Effect".to_string()), "voideffect");
+                    let saved = serde_json::to_vec(&custom).is_ok_and(|text| settings::replace_file(&path, &text).is_ok());
+                    self.status = if saved { "Effect saved".to_string() } else { "Could not save the effect".to_string() };
+                    self.effect_files = None;
                 }
             }
         });
-        let Some(entries) = Self::custom_folder().and_then(|folder| std::fs::read_dir(folder).ok()) else { return };
-        let mut files: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-        files.sort();
+        let files = self.effect_files.get_or_insert_with(|| {
+            let entries = Self::custom_folder().and_then(|folder| std::fs::read_dir(folder).ok());
+            let mut files: Vec<PathBuf> = entries.into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+            files.sort();
+            files
+        });
         let mut chosen = None;
         let mut remove = None;
-        for file in &files {
+        for file in files.iter() {
             let name = file.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
             if !filter.is_empty() && !name.to_lowercase().contains(filter) {
                 continue;
@@ -2274,7 +1849,18 @@ impl App {
             self.apply_custom_effect(&file);
         }
         if let Some(file) = remove {
-            let _ = std::fs::remove_file(file);
+            if let Err(error) = std::fs::remove_file(file) {
+                self.status = format!("Could not delete that effect: {error}");
+            }
+            self.effect_files = None;
+        }
+    }
+
+    fn resize_project(&mut self, width: u32, height: u32) {
+        let (width, height) = (width & !1, height & !1);
+        if (width, height) != (self.project.width & !1, self.project.height & !1) {
+            self.project.set_aspect(width, height);
+            self.auto_size = false;
         }
     }
 
@@ -2297,24 +1883,16 @@ impl App {
         });
         let title = self.title_edit.trim().to_string();
         if rename && !title.is_empty() && title != current {
-            if let Some(old) = self.path.clone() {
-                let clean: String = title.chars().filter(|c| c.is_alphanumeric() || " -_()".contains(*c)).collect();
-                let target = old.with_file_name(format!("{}.voidedit", clean.trim()));
-                if !target.exists() && std::fs::rename(&old, &target).is_ok() {
-                    self.projects.moved(&old, &target);
-                    self.path = Some(target);
-                } else {
-                    self.status = "Could not rename the project".to_string();
-                }
-            } else {
-                self.status = "Save the project before renaming it".to_string();
+            match self.path.clone() {
+                Some(old) => self.rename_project(&old, &title),
+                None => self.status = "Save the project before renaming it".to_string(),
             }
         }
         let (mut width, mut height) = (self.project.width, self.project.height);
         row(ui, "Resolution", &mut |ui| {
-            ui.add(egui::DragValue::new(&mut width).range(16..=8192));
+            width = settled(ui, "details-width", width, SIDE_RANGE, "");
             ui.label("x");
-            ui.add(egui::DragValue::new(&mut height).range(16..=8192));
+            height = settled(ui, "details-height", height, SIDE_RANGE, "");
         });
         row(ui, "Preset", &mut |ui| {
             egui::ComboBox::from_id_salt("project-size").width(150.0).selected_text("Choose a size").show_ui(ui, |ui| {
@@ -2326,9 +1904,7 @@ impl App {
                 }
             });
         });
-        if (width & !1, height & !1) != (self.project.width, self.project.height) {
-            self.project.set_aspect((width & !1).max(16), (height & !1).max(16));
-        }
+        self.resize_project(width, height);
         let mut background = self.project.background;
         row(ui, "Background", &mut |ui| {
             ui.color_edit_button_srgb(&mut background);
@@ -2398,11 +1974,9 @@ impl App {
                         ui.selectable_value(&mut chosen, fps, format!("{fps} fps"));
                     }
                 });
-                ui.add(egui::DragValue::new(&mut chosen).range(1..=240).suffix(" fps"));
+                chosen = settled(ui, "details-fps", chosen, 1..=240, " fps");
                 if chosen != current {
-                    let position = self.frame as f64 / current.max(1) as f64;
-                    self.project.set_fps(chosen);
-                    self.frame = (position * chosen as f64).round() as u32;
+                    self.change_fps(chosen);
                 }
             });
             if selected.is_none() {
@@ -2721,8 +2295,10 @@ impl App {
             found.dedup();
         }
         self.frames.want(found.into_iter().map(|(path, seconds)| FrameWant { path, seconds, scale }).collect());
+        self.note_changes();
         let generation = self.frames.generation();
-        let stale = self.rendered.as_ref().is_none_or(|(frame, project, s, g)| *frame != self.frame || *s != scale || *g != generation || *project != self.project);
+        let current = Some((self.frame, self.revision, scale, generation));
+        let stale = self.rendered != current;
         if stale || cheap_blur {
             let frames = self.frames.clone();
             if cheap_blur {
@@ -2743,27 +2319,14 @@ impl App {
                     voidedit_render::render_at(&self.project, wanted + 1, wanted as f32 + 1.0, scale, &mut self.blur_next, &images);
                     self.blur_generation = generation;
                 }
-                let amount = ((self.remainder * self.project.motion_blur.shutter.clamp(0.0, 1.0)) * 256.0) as u32;
-                self.preview.width = self.blur_current.width;
-                self.preview.height = self.blur_current.height;
-                self.preview.pixels.resize(self.blur_current.pixels.len(), 255);
-                if self.blur_next.pixels.len() == self.blur_current.pixels.len() {
-                    use rayon::prelude::*;
-                    self.preview.pixels.par_chunks_mut(4096).zip(self.blur_current.pixels.par_chunks(4096)).zip(self.blur_next.pixels.par_chunks(4096)).for_each(|((out, a), b)| {
-                        for ((pixel, from), to) in out.iter_mut().zip(a).zip(b) {
-                            *pixel = ((*from as u32 * (256 - amount) + *to as u32 * amount) >> 8) as u8;
-                        }
-                    });
-                } else {
-                    self.preview.pixels.copy_from_slice(&self.blur_current.pixels);
-                }
+                mix_frames(&mut self.preview, &self.blur_current, &self.blur_next, self.remainder * self.project.motion_blur.shutter.clamp(0.0, 1.0));
             } else {
                 self.blur_index = None;
                 render(&self.project, self.frame, scale, &mut self.preview, &|key| frames.latest(key));
             }
             let image = egui::ColorImage::from_rgba_unmultiplied([self.preview.width, self.preview.height], &self.preview.pixels);
             self.texture = Some(ui.ctx().load_texture("program", image, egui::TextureOptions::LINEAR));
-            self.rendered = Some((self.frame, self.project.clone(), scale, generation));
+            self.rendered = current;
         }
         ui.allocate_ui_with_layout(area, egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
             let shown = self.texture.as_ref().map(egui::TextureHandle::id);
@@ -2772,40 +2335,10 @@ impl App {
                 shown_rect = Some(picture.rect);
                 ui.painter().image(id, picture.rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 self.preview_overlay(ui, &picture);
-                if self.picking_key && picture.clicked() {
-                    self.picking_key = false;
+                if picture.clicked() {
                     if let Some(position) = picture.interact_pointer_pos() {
-                        let u = ((position.x - picture.rect.left()) / picture.rect.width()).clamp(0.0, 0.999);
-                        let v = ((position.y - picture.rect.top()) / picture.rect.height()).clamp(0.0, 0.999);
-                        let at = ((v * self.preview.height as f32) as usize * self.preview.width + (u * self.preview.width as f32) as usize) * 4;
-                        if let (Some(sample), Some(clip)) = (self.preview.pixels.get(at..at + 3), self.selected.and_then(|index| self.project.clips.get_mut(index))) {
-                            for effect in &mut clip.effects {
-                                if let Effect::Greenscreen { color, .. } = effect {
-                                    *color = [sample[0], sample[1], sample[2]];
-                                }
-                            }
-                        }
-                    }
-                } else if self.picking_track && picture.clicked() {
-                    if let (Some(position), Some(index)) = (picture.interact_pointer_pos(), self.selected) {
-                        if let Some(clip) = self.project.clips.get(index) {
-                            let px = (position.x - picture.rect.left()) / picture.rect.width() * self.project.width as f32;
-                            let py = (position.y - picture.rect.top()) / picture.rect.height() * self.project.height as f32;
-                            let ratio = clip.scale.at(self.frame as f32).max(0.01) / 100.0;
-                            let x = ((px - clip.x.at(self.frame as f32)) / ratio + clip.width / 2.0) as i64;
-                            let y = ((py - clip.y.at(self.frame as f32)) / ratio + clip.height / 2.0) as i64;
-                            self.picking_track = false;
-                            self.start_tracking(index, (x, y));
-                        }
-                    }
-                } else if self.drawing_mask && picture.clicked() {
-                    if let (Some(position), Some(clip)) = (picture.interact_pointer_pos(), self.selected.and_then(|index| self.project.clips.get_mut(index))) {
-                        let u = (position.x - picture.rect.left()) / picture.rect.width() * self.project.width as f32;
-                        let v = (position.y - picture.rect.top()) / picture.rect.height() * self.project.height as f32;
-                        let scale = clip.scale.at(self.frame as f32).max(0.01) / 100.0;
-                        let (half_w, half_h) = (clip.width * scale / 2.0, clip.height * scale / 2.0);
-                        let (x, y) = (clip.x.at(self.frame as f32), clip.y.at(self.frame as f32));
-                        clip.mask.points.push([(u - x + half_w) / (half_w * 2.0).max(1.0), (v - y + half_h) / (half_h * 2.0).max(1.0)]);
+                        let ratio = picture.rect.width() / self.project.width as f32;
+                        self.preview_clicked((position - picture.rect.min) / ratio.max(0.001));
                     }
                 }
             }
@@ -2851,7 +2384,7 @@ impl App {
             self.jump_edit(false);
         }
         if widgets::transport(&mut child, if self.playing { widgets::Glyph::Pause } else { widgets::Glyph::Play }, 18.0).on_hover_text("Play or pause (Space)").clicked() {
-            self.playing = !self.playing;
+            self.set_playing(!self.playing);
         }
         if widgets::transport(&mut child, widgets::Glyph::Forward, 14.0).on_hover_text("Next edit (Down)").clicked() {
             self.jump_edit(true);
@@ -2868,6 +2401,34 @@ impl App {
         });
     }
 
+    fn preview_clicked(&mut self, point: Vec2) {
+        let Some(index) = self.selected.filter(|index| *index < self.project.clips.len()) else { return };
+        let (frame, fps) = (self.frame, self.project.fps);
+        let clip = &self.project.clips[index];
+        let (u, v) = Placement::of(clip, frame, fps).to_unit(point.x, point.y);
+        if self.picking_key {
+            self.picking_key = false;
+            let source = clip.media.as_ref().and_then(|path| self.frames.latest(&voidedit_core::media_key(path, clip.media_seconds(frame, fps))));
+            let Some(source) = source.filter(|_| (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v)) else {
+                self.status = "Click a point on the selected video".into();
+                return;
+            };
+            let at = ((v * source.height as f32) as usize * source.width + (u * source.width as f32) as usize) * 4;
+            let Some(sample) = source.pixels.get(at..at + 3) else { return };
+            for effect in &mut self.project.clips[index].effects {
+                if let Effect::Greenscreen { color, .. } | Effect::ChromaKey { color, .. } = effect {
+                    color.copy_from_slice(sample);
+                }
+            }
+        } else if self.picking_track {
+            self.picking_track = false;
+            let point = ((u * clip.width) as i64, (v * clip.height) as i64);
+            self.start_tracking(index, point);
+        } else if self.drawing_mask {
+            self.project.clips[index].mask.points.push([u, v]);
+        }
+    }
+
     fn preview_overlay(&mut self, ui: &egui::Ui, picture: &egui::Response) {
         if self.drawing_mask || self.picking_track {
             return;
@@ -2875,27 +2436,20 @@ impl App {
         let Some(index) = self.selected.filter(|index| *index < self.project.clips.len()) else { return };
         let frame = self.frame;
         let time = frame as f32;
-        let ratio = picture.rect.width() / self.project.width as f32;
+        let ratio = (picture.rect.width() / self.project.width as f32).max(0.001);
         let clip = &self.project.clips[index];
         if frame < clip.start || frame >= clip.end {
             return;
         }
-        let to_screen = |x: f32, y: f32| picture.rect.min + Vec2::new(x, y) * ratio;
-        let scale = clip.scale.at(time).max(0.0) / 100.0;
-        let (center_x, center_y) = (clip.x.at(time), clip.y.at(time));
-        let (half_w, half_h) = (clip.width * scale / 2.0, clip.height * scale / 2.0);
-        let (sin, cos) = clip.rotation.at(time).to_radians().sin_cos();
-        let corner = |dx: f32, dy: f32| to_screen(center_x + dx * cos - dy * sin, center_y + dx * sin + dy * cos);
-        let corners = [corner(-half_w, -half_h), corner(half_w, -half_h), corner(half_w, half_h), corner(-half_w, half_h)];
+        let placement = Placement::of(clip, frame, self.project.fps);
+        let to_screen = |(x, y): (f32, f32)| picture.rect.min + Vec2::new(x, y) * ratio;
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| to_screen(placement.to_frame(u, v)));
+        let center = to_screen((placement.x, placement.y));
         let painter = ui.painter().with_clip_rect(picture.rect);
         let accent = self.accent();
-        let polygon = clip.mask.shape == MaskShape::Polygon;
-        let mask_points: Vec<Pos2> = if polygon {
-            clip.mask.points.iter().map(|point| corner((point[0] - 0.5) * half_w * 2.0, (point[1] - 0.5) * half_h * 2.0)).collect()
-        } else {
-            Vec::new()
-        };
-        if clip.text.is_none() {
+        let mask_points: Vec<Pos2> = if clip.mask.shape == MaskShape::Polygon { clip.mask.points.iter().map(|point| to_screen(placement.to_frame(point[0], point[1]))).collect() } else { Vec::new() };
+        let has_handles = clip.text.is_none();
+        if has_handles {
             for side in 0..4 {
                 painter.line_segment([corners[side], corners[(side + 1) % 4]], Stroke::new(1.0_f32, accent));
             }
@@ -2907,35 +2461,27 @@ impl App {
             painter.circle_filled(*point, 5.0, accent);
             painter.line_segment([*point, mask_points[(position + 1) % mask_points.len()]], Stroke::new(1.0_f32, Color32::WHITE));
         }
-        let pointer = picture.interact_pointer_pos();
-        if picture.drag_started() {
-            if let Some(position) = pointer {
-                let center = to_screen(center_x, center_y);
-                self.gizmo = if let Some(point) = mask_points.iter().position(|point| point.distance(position) < 9.0) {
-                    Some(Gizmo::MaskPoint(point))
-                } else if corners.iter().any(|point| point.distance(position) < 10.0) {
-                    Some(Gizmo::Scale { distance: center.distance(position).max(1.0), scale: clip.scale.at(time) })
-                } else {
-                    Some(Gizmo::Move)
-                };
-            }
+        if self.locked(index) {
+            return;
         }
-        if picture.dragged() {
-            let delta = picture.drag_delta() / ratio.max(0.001);
-            let center = to_screen(center_x, center_y);
-            let clip = &mut self.project.clips[index];
-            match self.gizmo {
-                Some(Gizmo::Move) => {
-                    if picture.drag_started() {
-                        self.gizmo_raw = (center_x, center_y);
-                    }
-                    self.gizmo_raw.0 += delta.x;
-                    self.gizmo_raw.1 += delta.y;
-                    let (mut next_x, mut next_y) = self.gizmo_raw;
+        let origin = ui.input(|input| input.pointer.press_origin());
+        if let Some(origin) = origin.filter(|_| picture.drag_started()) {
+            self.gizmo = Some(if let Some(point) = mask_points.iter().position(|point| point.distance(origin) < 9.0) {
+                Gizmo::MaskPoint(point)
+            } else if has_handles && corners.iter().any(|point| point.distance(origin) < 10.0) {
+                Gizmo::Scale { distance: center.distance(origin).max(1.0), scale: clip.scale.keyed(time) }
+            } else {
+                Gizmo::Move { x: clip.x.keyed(time), y: clip.y.keyed(time) }
+            });
+        }
+        if let (true, Some(gizmo), Some(origin), Some(position)) = (picture.dragged(), self.gizmo, origin, picture.interact_pointer_pos()) {
+            match gizmo {
+                Gizmo::Move { x, y } => {
+                    let (shift_x, shift_y) = (placement.x - clip.x.keyed(time), placement.y - clip.y.keyed(time));
+                    let moved = (position - origin) / ratio;
+                    let (mut next_x, mut next_y) = (x + shift_x + moved.x, y + shift_y + moved.y);
                     if self.settings.snapping && !ui.input(|input| input.modifiers.alt) {
-                        let reach = SNAP_PIXELS / ratio.max(0.001);
-                        let size = clip.scale.at(time) / 100.0;
-                        let (half_w, half_h) = (clip.width * size / 2.0, clip.height * size / 2.0);
+                        let reach = SNAP_PIXELS / ratio;
                         let (frame_w, frame_h) = (self.project.width as f32, self.project.height as f32);
                         let snap = |value: f32, half: f32, length: f32| {
                             [(length / 2.0, length / 2.0), (half, 0.0), (length - half, length), (length / 2.0 + half, length / 2.0), (length / 2.0 - half, length / 2.0)]
@@ -2943,34 +2489,28 @@ impl App {
                                 .filter(|(target, _)| (value - target).abs() < reach)
                                 .min_by(|a, b| (value - a.0).abs().total_cmp(&(value - b.0).abs()))
                         };
-                        let painter = ui.painter();
-                        let guide = Stroke::new(1.0_f32, self.settings_accent());
-                        if let Some((target, line)) = snap(next_x, half_w, frame_w) {
+                        let guide = Stroke::new(1.0_f32, accent);
+                        if let Some((target, line)) = snap(next_x, placement.width / 2.0, frame_w) {
                             next_x = target;
-                            painter.line_segment([to_screen(line, 0.0), to_screen(line, frame_h)], guide);
+                            painter.line_segment([to_screen((line, 0.0)), to_screen((line, frame_h))], guide);
                         }
-                        if let Some((target, line)) = snap(next_y, half_h, frame_h) {
+                        if let Some((target, line)) = snap(next_y, placement.height / 2.0, frame_h) {
                             next_y = target;
-                            painter.line_segment([to_screen(0.0, line), to_screen(frame_w, line)], guide);
+                            painter.line_segment([to_screen((0.0, line)), to_screen((frame_w, line))], guide);
                         }
                     }
                     let clip = &mut self.project.clips[index];
-                    clip.x.set(frame, next_x);
-                    clip.y.set(frame, next_y);
+                    clip.x.set(frame, next_x - shift_x);
+                    clip.y.set(frame, next_y - shift_y);
                 }
-                Some(Gizmo::Scale { distance, scale }) => {
-                    if let Some(position) = pointer {
-                        clip.scale.set(frame, scale * center.distance(position) / distance);
+                Gizmo::Scale { distance, scale } => self.project.clips[index].scale.set(frame, scale * center.distance(position) / distance),
+                Gizmo::MaskPoint(point) => {
+                    let local = (position - picture.rect.min) / ratio;
+                    let (u, v) = placement.to_unit(local.x, local.y);
+                    if let Some(target) = self.project.clips[index].mask.points.get_mut(point) {
+                        *target = [u, v];
                     }
                 }
-                Some(Gizmo::MaskPoint(point)) => {
-                    if let (Some(target), Some(position)) = (clip.mask.points.get_mut(point), pointer) {
-                        let (dx, dy) = ((position.x - center.x) / ratio, (position.y - center.y) / ratio);
-                        let (lx, ly) = (dx * cos + dy * sin, -dx * sin + dy * cos);
-                        *target = [lx / (half_w * 2.0).max(1.0) + 0.5, ly / (half_h * 2.0).max(1.0) + 0.5];
-                    }
-                }
-                None => {}
             }
         }
         if picture.drag_stopped() {
@@ -3038,14 +2578,11 @@ impl App {
                 ui.close();
             }
             if ui.button("Duplicate").clicked() {
-                self.copy();
-                self.paste();
+                self.duplicate();
                 ui.close();
             }
             if ui.button("Nest").clicked() {
-                self.project.nest(index);
-                self.selected = Some(self.project.clips.len() - 1);
-                self.menu_clip = None;
+                self.nest_clip(index);
                 ui.close();
                 return;
             }
@@ -3067,12 +2604,10 @@ impl App {
             ui.separator();
             if ui.button("Delete").clicked() {
                 self.delete_selected(false);
-                self.menu_clip = None;
                 ui.close();
             }
             if ui.button("Ripple delete").clicked() {
                 self.delete_selected(true);
-                self.menu_clip = None;
                 ui.close();
             }
         } else {
@@ -3098,6 +2633,96 @@ impl App {
                 ui.close();
             }
         }
+    }
+
+    fn pick(&mut self, index: usize, add: bool) {
+        let mut group = if add { self.selection() } else { Vec::new() };
+        if group.contains(&index) {
+            group.retain(|other| *other != index);
+        } else {
+            group.push(index);
+        }
+        self.selected = group.pop();
+        self.also_selected = group;
+    }
+
+    fn begin_drag(&mut self, index: usize, mode: DragMode, time: f32) {
+        let mut group = self.selection();
+        if !group.contains(&index) {
+            self.pick(index, false);
+            group = vec![index];
+        }
+        group.retain(|other| *other != index);
+        self.also_selected = group.clone();
+        self.selected = Some(index);
+        if self.locked(index) {
+            return;
+        }
+        if mode == DragMode::Move {
+            group.retain(|other| !self.locked(*other));
+        } else {
+            group.clear();
+        }
+        group.insert(0, index);
+        let clips: Vec<(usize, Clip)> = group.into_iter().map(|member| (member, self.project.clips[member].clone())).collect();
+        self.drag = Some(Drag { mode, grab: time - clips[0].1.start as f32, lead: index, clips });
+    }
+
+    fn continue_drag(&mut self, time: f32, target: Option<usize>, reach: u32) {
+        let Some(drag) = &self.drag else { return };
+        let (index, playhead) = (drag.lead, self.frame);
+        let members: Vec<usize> = drag.clips.iter().map(|(member, _)| *member).collect();
+        let snapped = |frame: u32| self.project.snap(frame, &members, playhead, reach);
+        let original = &drag.clips[0].1;
+        let mut line = None;
+        if drag.mode != DragMode::Move {
+            let mut clip = original.clone();
+            let wanted = time as u32;
+            let edge = snapped(wanted);
+            line = (edge != wanted).then_some(edge);
+            if drag.mode == DragMode::TrimStart {
+                clip.trim_start(edge);
+            } else {
+                clip.trim_end(edge);
+            }
+            self.project.clips[index] = clip;
+            self.snap_line = line;
+            return;
+        }
+        let length = original.length();
+        let wanted = (time - drag.grab).max(0.0) as u32;
+        let (by_start, by_end) = (snapped(wanted), snapped(wanted + length));
+        let mut start = wanted;
+        if by_start != wanted && (by_end == wanted + length || by_start.abs_diff(wanted) <= by_end.abs_diff(wanted + length)) {
+            line = Some(by_start);
+            start = by_start;
+        } else if by_end != wanted + length {
+            line = Some(by_end);
+            start = by_end.saturating_sub(length);
+        }
+        let lowest = drag.clips.iter().map(|(_, clip)| clip.start as i64).min().unwrap_or(0);
+        let shift = (start as i64 - original.start as i64).max(-lowest);
+        let climb = target.map_or(0, |target| target as i64 - original.track as i64);
+        let tracks = &self.project.tracks;
+        let fits = |clip: &Clip| {
+            let track = usize::try_from(clip.track as i64 + climb).ok().and_then(|track| tracks.get(track));
+            track.is_some_and(|track| !track.locked && tracks.get(clip.track).is_some_and(|before| before.kind == track.kind))
+        };
+        let climbs = drag.clips.iter().all(|(_, clip)| fits(clip));
+        let moved: Vec<(usize, Clip)> = drag
+            .clips
+            .iter()
+            .map(|(member, before)| {
+                let mut clip = before.clone();
+                clip.move_to((before.start as i64 + shift) as u32);
+                clip.track = if climbs { (before.track as i64 + climb) as usize } else { self.project.clips[*member].track };
+                (*member, clip)
+            })
+            .collect();
+        for (member, clip) in moved {
+            self.project.clips[member] = clip;
+        }
+        self.snap_line = line;
     }
 
     fn timeline(&mut self, ui: &mut egui::Ui) {
@@ -3149,6 +2774,7 @@ impl App {
         let painter = painter.with_clip_rect(below);
         let content = content.with_clip_rect(Rect::from_min_max(Pos2::new(lane, below.top()), rect.max));
         let pointer = response.interact_pointer_pos().or(response.hover_pos());
+        let aim = if response.drag_started() { ui.input(|input| input.pointer.press_origin()).or(pointer) } else { pointer };
         let mut header_click = None;
         for (row, track) in order.iter().enumerate() {
             let line = row_rect(row);
@@ -3221,16 +2847,15 @@ impl App {
                 content.rect_filled(block, 2.0_f32, Color32::from_gray(26));
                 content.rect_filled(name_bar, 0.0_f32, fill);
             }
-            if let (Some(path), Some(waves)) = (&clip.media, &waves) {
-                if let Some(Some(peaks)) = waves.get(path) {
+            if let (Some(path), Some(waves), false) = (&clip.media, &waves, is_video) {
+                if let Some(Some(wave)) = waves.get(path) {
                     let middle = block.center().y;
-                    let width = block.width().max(1.0);
-                    let color = if is_video { Color32::TRANSPARENT } else { Color32::from_white_alpha(190) };
                     let mut x = block.left().max(lane);
                     while x < block.right().min(rect.right()) {
-                        let position = ((x - block.left()) / width * peaks.len() as f32) as usize;
-                        let height = peaks.get(position).copied().unwrap_or(0.0).min(1.0) * block.height() * 0.42;
-                        content.line_segment([Pos2::new(x, middle - height), Pos2::new(x, middle + height)], Stroke::new(1.0_f32, color));
+                        let seconds = clip.media_seconds_at((x - lane) / zoom + scroll, self.project.fps);
+                        let position = (seconds / wave.seconds.max(0.001) * wave.peaks.len() as f64) as usize;
+                        let height = wave.peaks.get(position).copied().unwrap_or(0.0).min(1.0) * block.height() * 0.42;
+                        content.line_segment([Pos2::new(x, middle - height), Pos2::new(x, middle + height)], Stroke::new(1.0_f32, Color32::from_white_alpha(190)));
                         x += 2.0;
                     }
                 }
@@ -3264,13 +2889,13 @@ impl App {
                 }
             }
             content.with_clip_rect(block.intersect(content.clip_rect())).text(name_bar.left_center() + Vec2::new(6.0, 0.0), egui::Align2::LEFT_CENTER, &clip.name, egui::FontId::proportional(11.0), Color32::WHITE);
-            if let Some(p) = pointer.filter(|p| block.contains(*p) && p.x >= lane) {
+            if let Some(p) = aim.filter(|p| block.contains(*p) && p.x >= lane && p.y >= below.top()) {
                 let mode = if p.x - block.left() < 7.0 {
-                    Drag::TrimStart
+                    DragMode::TrimStart
                 } else if block.right() - p.x < 7.0 {
-                    Drag::TrimEnd
+                    DragMode::TrimEnd
                 } else {
-                    Drag::Move { grab: (p.x - lane) / zoom + scroll - clip.start as f32 }
+                    DragMode::Move
                 };
                 hit = Some((index, mode));
             }
@@ -3279,113 +2904,50 @@ impl App {
         if let Some((_, mode)) = hit {
             if self.tool == Tool::Razor {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-            } else if matches!(mode, Drag::TrimStart | Drag::TrimEnd) {
+            } else if mode != DragMode::Move {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
         }
-        if let Some(pos) = pointer {
-            let time = ((pos.x - lane) / zoom + scroll).clamp(0.0, self.project.duration as f32 - 1.0);
-            let in_ruler = pos.y < rect.top() + RULER_HEIGHT;
-            if (response.drag_started() || response.clicked()) && pos.x >= lane {
-                if in_ruler {
-                    self.frame = time as u32;
-                } else if let Some((index, mode)) = hit {
-                    let locked = self.project.tracks[self.project.clips[index].track].locked;
-                    if self.tool == Tool::Razor && !locked {
-                        self.project.split(index, time as u32);
-                    } else {
-                        if ui.input(|i| i.modifiers.command) && response.clicked() {
-                            if let Some(previous) = self.selected.filter(|previous| *previous != index) {
-                                if !self.also_selected.contains(&previous) {
-                                    self.also_selected.push(previous);
-                                }
-                            }
-                            self.also_selected.retain(|other| *other != index);
-                        } else if !self.also_selected.contains(&index) && self.selected != Some(index) {
-                            self.also_selected.clear();
-                        }
-                        self.selected = Some(index);
-                        self.drag = (response.drag_started() && !locked).then_some((index, mode));
-                    }
+        let last_frame = (self.project.duration as f32 - 1.0).max(0.0);
+        let time_at = |x: f32| ((x - lane) / zoom + scroll).clamp(0.0, last_frame);
+        if let Some(from) = aim.filter(|from| (response.drag_started() || response.clicked()) && from.x >= lane) {
+            let time = time_at(from.x);
+            if from.y < rect.top() + RULER_HEIGHT {
+                self.frame = time as u32;
+                self.scrubbing = response.drag_started();
+            } else if let Some((index, mode)) = hit {
+                if self.tool == Tool::Razor && !self.locked(index) {
+                    self.project.split(index, time as u32);
                 } else if response.clicked() {
-                    self.selected = None;
-                    self.also_selected.clear();
+                    self.pick(index, ui.input(|input| input.modifiers.command));
+                } else {
+                    self.begin_drag(index, mode, time);
                 }
+            } else if response.clicked() {
+                self.deselect();
             }
-            if response.dragged() {
-                if let Some((index, mode)) = self.drag {
-                    let row = ((pos.y - rect.top() - RULER_HEIGHT + scroll_y) / TRACK_HEIGHT).max(0.0) as usize;
-                    let target = order.get(row).copied();
-                    let reach = if self.settings.snapping { (10.0 / zoom) as u32 + 1 } else { 0 };
-                    let mut line = None;
-                    let frames = self.project.snap(time as u32, Some(index), self.frame, reach);
-                    let snap_start = self.project.clone();
-                    let mut group_shift = 0i64;
-                    if let Some(clip) = self.project.clips.get_mut(index) {
-                        match mode {
-                            Drag::Move { grab } => {
-                                let length = clip.end - clip.start;
-                                let wanted = (time - grab).max(0.0) as u32;
-                                let by_start = snap_start.snap(wanted, Some(index), self.frame, reach);
-                                let by_end = snap_start.snap(wanted + length, Some(index), self.frame, reach);
-                                let start = if by_start != wanted && (by_end == wanted + length || by_start.abs_diff(wanted) <= by_end.abs_diff(wanted + length)) {
-                                    line = Some(by_start);
-                                    by_start
-                                } else if by_end != wanted + length {
-                                    line = Some(by_end);
-                                    by_end.saturating_sub(length)
-                                } else {
-                                    wanted
-                                };
-                                let shift = start as i64 - clip.start as i64;
-                                clip.start = start;
-                                clip.end = start + length;
-                                group_shift = shift;
-                                if let Some(target) = target {
-                                    let tracks = &snap_start.tracks;
-                                    if tracks[target].kind == tracks[clip.track].kind && !tracks[target].locked {
-                                        clip.track = target;
-                                    }
-                                }
-                            }
-                            Drag::TrimStart => {
-                                let start = frames.min(clip.end - 1);
-                                line = (frames != time as u32).then_some(frames);
-                                clip.offset = (clip.offset as i64 + start as i64 - clip.start as i64).max(0) as u32;
-                                clip.start = start;
-                            }
-                            Drag::TrimEnd => {
-                                line = (frames != time as u32).then_some(frames);
-                                clip.end = frames.max(clip.start + 1);
-                            }
-                        }
-                    }
-                    self.snap_line = line;
-                    if group_shift != 0 {
-                        let lowest = self.also_selected.iter().filter_map(|other| self.project.clips.get(*other)).map(|clip| clip.start as i64).min().unwrap_or(0);
-                        let shift = group_shift.max(-lowest);
-                        for other in self.also_selected.clone() {
-                            if let Some(clip) = self.project.clips.get_mut(other) {
-                                clip.start = (clip.start as i64 + shift) as u32;
-                                clip.end = (clip.end as i64 + shift) as u32;
-                            }
-                        }
-                    }
-                } else if in_ruler {
-                    self.frame = time as u32;
-                }
+        }
+        if let Some(position) = pointer.filter(|_| response.dragged()) {
+            let time = time_at(position.x);
+            if self.scrubbing {
+                self.frame = time as u32;
+            } else {
+                let row = ((position.y - rect.top() - RULER_HEIGHT + scroll_y) / TRACK_HEIGHT).max(0.0) as usize;
+                self.continue_drag(time, order.get(row).copied(), if self.settings.snapping { (10.0 / zoom) as u32 + 1 } else { 0 });
             }
         }
         if response.drag_stopped() {
             self.drag = None;
+            self.scrubbing = false;
             self.snap_line = None;
         }
         if response.secondary_clicked() {
             self.menu_opened = Instant::now();
-            self.menu_clip = hit.map(|(index, _)| index);
-            if self.menu_clip.is_some() {
-                self.selected = self.menu_clip;
+            let clicked = hit.map(|(index, _)| index);
+            if let Some(index) = clicked.filter(|index| !self.selection().contains(index)) {
+                self.pick(index, false);
             }
+            self.menu_clip = clicked;
         }
         response.context_menu(|ui| self.timeline_menu(ui));
         if self.project.clips.is_empty() {
@@ -3448,6 +3010,29 @@ fn system_fonts() -> &'static [(String, String)] {
         fonts.sort();
         fonts
     })
+}
+
+fn settled(ui: &mut egui::Ui, name: &str, current: u32, range: std::ops::RangeInclusive<u32>, suffix: &str) -> u32 {
+    let id = egui::Id::new(("settled", name));
+    let mut value = ui.data(|data| data.get_temp(id)).unwrap_or(current);
+    let response = ui.add(egui::DragValue::new(&mut value).range(range).suffix(suffix));
+    if response.dragged() || response.has_focus() {
+        ui.data_mut(|data| data.insert_temp(id, value));
+        return current;
+    }
+    ui.data_mut(|data| data.remove::<u32>(id));
+    value
+}
+
+fn store_effect(file: &std::path::Path, folder: &std::path::Path) -> bool {
+    let (Some(name), Some(stem), Ok(bytes)) = (file.file_name(), file.file_stem(), std::fs::read(file)) else { return false };
+    let same = folder.join(name);
+    if std::fs::read(&same).is_ok_and(|existing| existing == bytes) {
+        return true;
+    }
+    let extension = file.extension().map_or_else(String::new, |extension| extension.to_string_lossy().into_owned());
+    let target = if same.exists() { home::unique_path(folder, &stem.to_string_lossy(), &extension) } else { same };
+    settings::replace_file(&target, &bytes).is_ok()
 }
 
 fn text_controls(ui: &mut egui::Ui, clip: &mut Clip) {
@@ -3547,9 +3132,10 @@ fn animation_controls(ui: &mut egui::Ui, clip: &mut Clip, accent: Color32) {
         }
         if !clip.animations.is_empty() && ui.button(format!("{}  Save", ph::FLOPPY_DISK)).on_hover_text("Save this stack as a preset").clicked() {
             let folder = Settings::folder().map(|folder| folder.join("animations"));
-            if let (Some(folder), Ok(text)) = (folder, serde_json::to_string_pretty(&clip.animations)) {
+            if let (Some(folder), Ok(text)) = (folder, serde_json::to_vec(&clip.animations)) {
                 let _ = std::fs::create_dir_all(&folder);
-                let _ = std::fs::write(folder.join(format!("{}.json", clip.name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], ""))), text);
+                let name = home::clean_name(&clip.name).unwrap_or_else(|| "Animation".to_string());
+                let _ = settings::replace_file(&home::unique_path(&folder, &name, "json"), &text);
             }
         }
     });
@@ -3626,7 +3212,7 @@ fn section(ui: &mut egui::Ui, tab: usize, title: impl Into<String>, open: bool, 
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_now();
+        self.close();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -3644,6 +3230,10 @@ impl App {
         let ctx = &root.ctx().clone();
         if self.project.motion_blur != self.settings.motion_blur && !ctx.input(|input| input.pointer.any_down()) {
             self.settings.motion_blur = self.project.motion_blur.clone();
+            self.settings_changed = true;
+        }
+        if self.settings_changed && !ctx.input(|input| input.pointer.any_down()) {
+            self.settings_changed = false;
             self.settings.save();
         }
         if self.applied_round != Some(self.settings.rounded) {
@@ -3654,14 +3244,17 @@ impl App {
         self.sync_wallpaper(ctx);
         self.paint_background(ctx);
         if self.show_home {
+            self.take_dropped_files(ctx);
+        }
+        if self.show_home {
             self.window_edges(ctx);
             self.windows(ctx);
             self.show_home(root);
             return;
         }
         self.input(ctx);
+        self.note_changes();
         self.tick(ctx);
-        self.sync_audio(ctx);
         self.autosave();
         self.finish_tracking();
         self.finish_captions();
@@ -3713,9 +3306,8 @@ impl App {
             }
         });
         self.finish_media_drag(ctx);
-        if !ctx.input(|i| i.pointer.any_down()) && self.project != self.committed {
-            let before = std::mem::replace(&mut self.committed, self.project.clone());
-            self.history.record(before);
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.record_changes();
         }
     }
 }

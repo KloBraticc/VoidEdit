@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rayon.workspace = true
 voidedit-audio.workspace = true
 voidedit-core.workspace = true
 voidedit-render.workspace = true
@@ -24,3 +23,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 window-vibrancy = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

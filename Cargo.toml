@@ -17,7 +17,7 @@ voidedit-export = { path = "crates/voidedit-export" }
 voidedit-fx = { path = "crates/voidedit-fx" }
 voidedit-net = { path = "crates/voidedit-net" }
 voidedit-ui = { path = "crates/voidedit-ui" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 rayon = "1"
 eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }

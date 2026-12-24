@@ -3,7 +3,15 @@ pub mod expression;
 
 pub use animation::{AnimKind, Animation, Curve, Trigger};
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,14 +80,43 @@ impl Param {
     }
 
     pub fn at(&self, frame: f32) -> f32 {
+        self.at_rate(frame, DEFAULT_FPS)
+    }
+
+    pub fn at_rate(&self, frame: f32, fps: u32) -> f32 {
         let value = self.keyed(frame);
         match &self.expression {
-            Some(text) => expression::evaluate(text, value, frame).unwrap_or(value),
+            Some(text) => expression::evaluate(text, value, frame, fps).unwrap_or(value),
             None => value,
         }
     }
 
-    fn keyed(&self, frame: f32) -> f32 {
+    pub fn moves(&self) -> bool {
+        !self.keys.is_empty() || self.expression.is_some()
+    }
+
+    fn remap(&mut self, frame: impl Fn(u32) -> u32) {
+        for key in &mut self.keys {
+            key.frame = frame(key.frame);
+        }
+        self.tidy();
+    }
+
+    fn rescale(&mut self, value: impl Fn(f32) -> f32) {
+        self.base = value(self.base);
+        for key in &mut self.keys {
+            key.value = value(key.value);
+        }
+    }
+
+    fn tidy(&mut self) {
+        self.keys.sort_by_key(|key| key.frame);
+        self.keys.reverse();
+        self.keys.dedup_by_key(|key| key.frame);
+        self.keys.reverse();
+    }
+
+    pub fn keyed(&self, frame: f32) -> f32 {
         let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
             return self.base;
         };
@@ -125,7 +162,7 @@ impl Param {
                 self.base = self.keys[index].value;
                 self.keys.remove(index);
             }
-            Err(_) => self.set_key(frame, self.at(frame as f32)),
+            Err(_) => self.set_key(frame, self.keyed(frame as f32)),
         }
     }
 }
@@ -298,7 +335,52 @@ pub const EFFECT_NAMES: [&str; 50] = [
     "Brightness", "Tint", "Invert", "Grayscale", "Sepia", "Contrast", "Saturation", "Exposure", "Temperature", "Posterize", "Vignette", "Pixelate", "Blur", "Flip Horizontal", "Flip Vertical",
 ];
 
+macro_rules! effect_params {
+    ($effect:expr, $values:ident) => {
+        match $effect {
+            Effect::Brightness { amount } | Effect::Tint { amount, .. } | Effect::Contrast { amount } | Effect::Saturation { amount } | Effect::Exposure { amount } | Effect::Temperature { amount } => vec![amount],
+            Effect::Vignette { amount } | Effect::Vibrance { amount } | Effect::ZoomBlur { amount } | Effect::Letterbox { amount } | Effect::GradientOverlay { amount, .. } | Effect::ChromaticAberration { amount } => vec![amount],
+            Effect::Fisheye { amount } | Effect::Gamma { amount } | Effect::Noise { amount } | Effect::Sharpen { amount } | Effect::Glow { amount } => vec![amount],
+            Effect::Posterize { levels } => vec![levels],
+            Effect::Pixelate { size } | Effect::Border { size, .. } => vec![size],
+            Effect::Blur { radius } => vec![radius],
+            Effect::Solarize { level } | Effect::Threshold { level } => vec![level],
+            Effect::MotionBlur { length } => vec![length],
+            Effect::Ripple { amount, frequency } => vec![amount, frequency],
+            Effect::Tile { count } => vec![count],
+            Effect::Scanlines { strength, spacing } => vec![strength, spacing],
+            Effect::Swirl { angle } => vec![angle],
+            Effect::Kaleidoscope { segments } => vec![segments],
+            Effect::HueShift { degrees } => vec![degrees],
+            Effect::Levels { black, white } => vec![black, white],
+            Effect::ColorBalance { red, green, blue } => vec![red, green, blue],
+            Effect::ChromaKey { tolerance, softness, .. } => vec![tolerance, softness],
+            Effect::Greenscreen { similarity, smoothness, spill, choke, feather, .. } => vec![similarity, smoothness, spill, choke, feather],
+            Effect::Curves { shadows, midtones, highlights } => vec![shadows, midtones, highlights],
+            Effect::DropShadow { x, y, opacity } => vec![x, y, opacity],
+            Effect::Wave { amplitude, frequency } => vec![amplitude, frequency],
+            Effect::Library { values, .. } => values
+                .$values()
+                .flat_map(|value| match value {
+                    LibValue::Number(number) => vec![number],
+                    LibValue::Point(x, y) => vec![x, y],
+                    LibValue::Color(_) | LibValue::Check(_) | LibValue::Choice(_) => Vec::new(),
+                })
+                .collect(),
+            Effect::Invert | Effect::Grayscale | Effect::Sepia | Effect::FlipHorizontal | Effect::FlipVertical | Effect::Duotone { .. } | Effect::Mirror | Effect::Sketch | Effect::Emboss | Effect::ChannelSwap | Effect::ColorWheels { .. } | Effect::Lut { .. } | Effect::EdgeDetect => Vec::new(),
+        }
+    };
+}
+
 impl Effect {
+    pub fn params(&self) -> Vec<&Param> {
+        effect_params!(self, values)
+    }
+
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        effect_params!(self, values_mut)
+    }
+
     pub fn create(name: &str) -> Option<Effect> {
         Some(match name {
             "Brightness" => Effect::Brightness { amount: Param::new(0.0) },
@@ -412,12 +494,32 @@ impl Effect {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimeLine {
+    pub rate: f64,
+    pub shift: f64,
+}
+
+impl TimeLine {
+    pub fn at(&self, seconds: f64) -> f64 {
+        seconds * self.rate + self.shift
+    }
+
+    pub fn inverse(&self, seconds: f64) -> f64 {
+        (seconds - self.shift) / self.rate
+    }
+
+    pub fn after(&self, outer: &TimeLine) -> TimeLine {
+        TimeLine { rate: self.rate * outer.rate, shift: self.at(outer.shift) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub name: String,
     pub track: usize,
     pub media: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub offset: u32,
     pub shape: Shape,
     pub color: [u8; 3],
@@ -432,36 +534,36 @@ pub struct Clip {
     pub opacity: Param,
     pub effects: Vec<Effect>,
     pub visible: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default = "default_text_size")]
     pub text_size: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub fade_in: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub fade_out: u32,
     #[serde(default = "default_volume")]
     pub volume: Param,
     #[serde(default = "default_speed")]
     pub speed: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub reverse: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub blend: Blend,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub transition_in: Transition,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub transition_out: Transition,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub mask: Mask,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub text_stroke: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub text_background: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub typewriter: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nested: Option<Box<Project>>,
+    pub nested: Option<Arc<Project>>,
     #[serde(default = "default_zero")]
     pub rotation_x: Param,
     #[serde(default = "default_zero")]
@@ -470,21 +572,21 @@ pub struct Clip {
     pub depth: Param,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lottie: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub animations: Vec<Animation>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub text_style: TextStyle,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub audio_fx: Vec<voidedit_audio::Effect>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub spatial: voidedit_audio::Spatial,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub muted: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub pan: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub bass: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub treble: f32,
 }
 
@@ -523,15 +625,109 @@ impl Clip {
         (entering.clamp(0.0, 1.0), leaving.clamp(0.0, 1.0))
     }
 
+    pub fn length(&self) -> u32 {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn source_frame(&self, time: f64) -> f64 {
+        let elapsed = (time - self.start as f64).max(0.0);
+        let position = if self.reverse { (self.length() as f64 - 1.0 - elapsed).max(0.0) } else { elapsed };
+        position * self.speed.max(MIN_SPEED) as f64 + self.offset as f64
+    }
+
+    pub fn source_line(&self, fps: u32) -> TimeLine {
+        let fps = fps.max(1) as f64;
+        let speed = self.speed.max(MIN_SPEED) as f64;
+        let offset = self.offset as f64 / fps;
+        if self.reverse { TimeLine { rate: -speed, shift: offset + self.end as f64 / fps * speed } } else { TimeLine { rate: speed, shift: offset - self.start as f64 / fps * speed } }
+    }
+
     pub fn media_seconds(&self, frame: u32, fps: u32) -> f64 {
-        self.media_seconds_at(frame as f32, fps)
+        self.source_frame(frame as f64) / fps.max(1) as f64
     }
 
     pub fn media_seconds_at(&self, time: f32, fps: u32) -> f64 {
-        let length = self.end.saturating_sub(self.start) as f64;
-        let elapsed = (time as f64 - self.start as f64).max(0.0);
-        let position = if self.reverse { (length - 1.0 - elapsed).max(0.0) } else { elapsed };
-        (position * self.speed.max(0.01) as f64 + self.offset as f64) / fps.max(1) as f64
+        self.source_frame(time as f64) / fps.max(1) as f64
+    }
+
+    pub fn placement(&self) -> [&Param; 8] {
+        [&self.x, &self.y, &self.scale, &self.rotation, &self.rotation_x, &self.rotation_y, &self.depth, &self.opacity]
+    }
+
+    pub fn params(&self) -> Vec<&Param> {
+        let mut params = self.placement().to_vec();
+        params.push(&self.volume);
+        params.extend(self.effects.iter().flat_map(Effect::params));
+        params
+    }
+
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut params = vec![&mut self.x, &mut self.y, &mut self.scale, &mut self.rotation, &mut self.rotation_x, &mut self.rotation_y, &mut self.depth, &mut self.opacity, &mut self.volume];
+        params.extend(self.effects.iter_mut().flat_map(Effect::params_mut));
+        params
+    }
+
+    pub fn move_to(&mut self, start: u32) {
+        let shift = start as i64 - self.start as i64;
+        if shift == 0 {
+            return;
+        }
+        let moved = |frame: u32| (frame as i64 + shift).clamp(0, u32::MAX as i64 - 1) as u32;
+        self.end = moved(self.end).max(start + 1);
+        self.start = start;
+        for param in self.params_mut() {
+            param.remap(moved);
+        }
+    }
+
+    pub fn trim_start(&mut self, start: u32) {
+        let start = start.min(self.end.saturating_sub(1));
+        let speed = self.speed.max(MIN_SPEED) as f64;
+        if self.reverse {
+            self.start = start;
+            return;
+        }
+        let earliest = self.start as f64 - self.offset as f64 / speed;
+        let start = if self.media.is_some() || self.nested.is_some() || self.lottie.is_some() { start.max(earliest.ceil().max(0.0) as u32) } else { start };
+        self.offset = (self.offset as f64 + (start as f64 - self.start as f64) * speed).round().max(0.0) as u32;
+        self.start = start;
+    }
+
+    pub fn trim_end(&mut self, end: u32) {
+        let mut end = end.max(self.start + 1);
+        if self.reverse {
+            let speed = self.speed.max(MIN_SPEED) as f64;
+            end = end.min((self.end as f64 + self.offset as f64 / speed).floor() as u32).max(self.start + 1);
+            self.offset = (self.offset as f64 + (self.end as f64 - end as f64) * speed).round().max(0.0) as u32;
+        }
+        self.end = end;
+    }
+
+    fn cut(&mut self, frame: u32) -> Clip {
+        let mut right = self.clone();
+        self.trim_end(frame);
+        self.fade_out = 0;
+        self.transition_out = Transition::Fade;
+        self.animations.retain(|animation| animation.trigger != Trigger::Out);
+        right.trim_start(frame);
+        right.fade_in = 0;
+        right.transition_in = Transition::Fade;
+        right.animations.retain(|animation| animation.trigger != Trigger::In);
+        right
+    }
+
+    pub fn at_time(&self, time: f32, fps: u32) -> Cow<'_, Clip> {
+        let expressive = self.params().iter().any(|param| param.expression.is_some());
+        if !expressive && self.animations.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let mut clip = self.clone();
+        if expressive {
+            for param in clip.params_mut().into_iter().filter(|param| param.expression.is_some()) {
+                *param = Param::new(param.at_rate(time, fps));
+            }
+        }
+        if clip.animations.is_empty() { Cow::Owned(clip) } else { Cow::Owned(clip.animated(time)) }
     }
 }
 
@@ -569,13 +765,13 @@ pub struct Project {
     pub tracks: Vec<Track>,
     pub clips: Vec<Clip>,
     pub media: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub markers: Vec<u32>,
     #[serde(default = "default_track_volume")]
     pub master_volume: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub motion_blur: MotionBlur,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub master_fx: Vec<voidedit_audio::Effect>,
 }
 
@@ -618,40 +814,51 @@ impl Project {
         clip
     }
 
-    pub fn nest(&mut self, index: usize) {
-        if index >= self.clips.len() {
-            return;
+    fn nesting(&self) -> u32 {
+        self.clips.iter().filter_map(|clip| clip.nested.as_ref()).map(|inner| inner.nesting() + 1).max().unwrap_or(0)
+    }
+
+    pub fn nest(&mut self, index: usize) -> bool {
+        let Some(clip) = self.clips.get(index) else { return false };
+        if clip.nested.as_ref().is_some_and(|inner| inner.nesting() + 2 > MAX_NESTING) {
+            return false;
         }
         let mut inner_clip = self.clips.remove(index);
         let (start, end) = (inner_clip.start, inner_clip.end);
         let track = inner_clip.track;
-        inner_clip.start = 0;
-        inner_clip.end = end - start;
+        inner_clip.move_to(0);
         let mut inner = Project { width: self.width, height: self.height, fps: self.fps, duration: end - start + 1, background: [0, 0, 0], media: Vec::new(), markers: Vec::new(), ..Project::default() };
-        inner_clip.track = inner.track_of(self.tracks[track].kind);
+        inner_clip.track = inner.track_of(self.tracks.get(track).map_or(TrackKind::Video, |track| track.kind));
         inner.clips.push(inner_clip);
         let mut outer = self.new_clip(Shape::Solid, start);
         outer.name = "Nested".into();
         outer.end = end;
         outer.track = track;
-        outer.nested = Some(Box::new(inner));
+        outer.nested = Some(Arc::new(inner));
         self.clips.push(outer);
+        true
+    }
+
+    pub fn used_media(&self) -> BTreeSet<String> {
+        let mut used: BTreeSet<String> = self.media.iter().cloned().collect();
+        for clip in &self.clips {
+            used.extend(clip.media.clone());
+            if let Some(inner) = &clip.nested {
+                used.extend(inner.used_media());
+            }
+        }
+        used
     }
 
     pub fn has_movement(&self) -> bool {
         self.clips.iter().any(|clip| {
-            let keyed = [&clip.x, &clip.y, &clip.scale, &clip.rotation, &clip.rotation_x, &clip.rotation_y, &clip.depth, &clip.opacity].iter().any(|param| !param.keys.is_empty() || param.expression.is_some());
-            let effect_keys = clip.effects.iter().any(|effect| serde_json::to_value(effect).is_ok_and(|value| has_keyframes(&value)));
-            keyed || effect_keys || clip.fade_in > 0 || clip.fade_out > 0 || !clip.animations.is_empty() || clip.nested.is_some() || clip.lottie.is_some() || clip.typewriter || clip.text_style.wave != 0.0
+            let keyed = clip.placement().iter().any(|param| param.moves()) || clip.effects.iter().flat_map(Effect::params).any(Param::moves);
+            keyed || clip.fade_in > 0 || clip.fade_out > 0 || !clip.animations.is_empty() || clip.nested.is_some() || clip.lottie.is_some() || clip.typewriter || clip.text_style.wave != 0.0
         })
     }
 
     pub fn has_motion(&self) -> bool {
-        self.clips.iter().any(|clip| {
-            let keyed = [&clip.x, &clip.y, &clip.scale, &clip.rotation, &clip.rotation_x, &clip.rotation_y, &clip.depth, &clip.opacity].iter().any(|param| !param.keys.is_empty() || param.expression.is_some());
-            let timed = clip.fade_in > 0 || clip.fade_out > 0;
-            keyed || timed || !clip.animations.is_empty() || !clip.effects.is_empty() || clip.nested.is_some() || clip.lottie.is_some() || clip.typewriter || clip.text_style.wave != 0.0 || !clip.mask.points.is_empty()
-        })
+        self.has_movement() || self.clips.iter().any(|clip| !clip.effects.is_empty())
     }
 
     pub fn set_fps(&mut self, fps: u32) {
@@ -676,16 +883,11 @@ impl Project {
                 animation.delay = scaled(animation.delay);
                 animation.duration = scaled(animation.duration).max(1);
             }
-            let nested = clip.nested.take();
-            if let Ok(mut value) = serde_json::to_value(&*clip) {
-                scale_keyframes(&mut value, ratio);
-                if let Ok(updated) = serde_json::from_value::<Clip>(value) {
-                    *clip = updated;
-                }
+            for param in clip.params_mut() {
+                param.remap(scaled);
             }
-            clip.nested = nested;
             if let Some(inner) = &mut clip.nested {
-                inner.set_fps(fps);
+                Arc::make_mut(inner).set_fps(fps);
             }
         }
         self.fps = fps;
@@ -710,12 +912,11 @@ impl Project {
             return;
         }
         for clip in &self.clips {
-            if !clip.visible || frame < clip.start || frame >= clip.end || self.tracks.get(clip.track).is_some_and(|track| track.kind != TrackKind::Video) {
+            if !clip.visible || frame < clip.start || frame >= clip.end || self.tracks.get(clip.track).is_none_or(|track| track.kind != TrackKind::Video) {
                 continue;
             }
             if let Some(inner) = &clip.nested {
-                let shift = clip.offset as f32 - clip.start as f32;
-                inner.wanted_media_at(frame - clip.start + clip.offset, time + shift, depth + 1, found);
+                inner.wanted_media_at(clip.source_frame(frame as f64) as u32, clip.source_frame(time as f64) as f32, depth + 1, found);
             } else if let Some(path) = &clip.media {
                 found.push((path.clone(), clip.media_seconds_at(time, self.fps)));
             }
@@ -731,7 +932,7 @@ impl Project {
                 continue;
             }
             if let Some(inner) = &clip.nested {
-                inner.wanted_media(frame - clip.start + clip.offset, depth + 1, found);
+                inner.wanted_media(clip.source_frame(frame as f64) as u32, depth + 1, found);
             } else if let Some(path) = &clip.media {
                 found.push((path.clone(), clip.media_seconds(frame, self.fps)));
             }
@@ -742,12 +943,11 @@ impl Project {
         let (old_w, old_h) = (self.width as f32, self.height as f32);
         self.width = width;
         self.height = height;
-        let fit = (width as f32 / old_w).min(height as f32 / old_h);
+        let fit = (width as f32 / old_w.max(1.0)).min(height as f32 / old_h.max(1.0));
         for clip in &mut self.clips {
-            let (x, y) = (clip.x.base, clip.y.base);
-            clip.x.base = (x - old_w / 2.0) * fit + width as f32 / 2.0;
-            clip.y.base = (y - old_h / 2.0) * fit + height as f32 / 2.0;
-            clip.scale.base *= fit;
+            clip.x.rescale(|x| (x - old_w / 2.0) * fit + width as f32 / 2.0);
+            clip.y.rescale(|y| (y - old_h / 2.0) * fit + height as f32 / 2.0);
+            clip.scale.rescale(|scale| scale * fit);
         }
     }
 
@@ -774,13 +974,12 @@ impl Project {
         let gap = removed.end - removed.start;
         for clip in &mut self.clips {
             if clip.track == removed.track && clip.start >= removed.end {
-                clip.start -= gap;
-                clip.end -= gap;
+                clip.move_to(clip.start - gap);
             }
         }
     }
 
-    pub fn snap(&self, frame: u32, skip: Option<usize>, playhead: u32, reach: u32) -> u32 {
+    pub fn snap(&self, frame: u32, skip: &[usize], playhead: u32, reach: u32) -> u32 {
         let mut best = frame;
         let mut distance = reach + 1;
         let mut consider = |point: u32| {
@@ -792,7 +991,7 @@ impl Project {
         };
         consider(playhead);
         for (index, clip) in self.clips.iter().enumerate() {
-            if Some(index) != skip {
+            if !skip.contains(&index) {
                 consider(clip.start);
                 consider(clip.end);
             }
@@ -805,14 +1004,14 @@ impl Project {
 
     pub fn add_caption(&mut self, from: f64, to: f64, text: &str) {
         let fps = self.fps as f64;
-        let mut clip = self.new_text((from * fps) as u32);
-        clip.end = ((to * fps) as u32).max(clip.start + 1);
+        let mut clip = self.new_text((from * fps).round() as u32);
+        clip.end = ((to * fps).round() as u32).max(clip.start + 1);
         clip.name = "Caption".into();
         clip.text = Some(text.to_string());
         clip.text_size = 54.0;
         clip.text_stroke = 3.0;
         clip.y = Param::new(self.height as f32 * 0.88);
-        clip.track = self.tracks.len() - 1;
+        clip.track = self.tracks.iter().rposition(|track| track.kind == TrackKind::Video && !track.locked).unwrap_or(clip.track);
         self.duration = self.duration.max(clip.end + self.fps);
         self.clips.push(clip);
     }
@@ -835,7 +1034,7 @@ impl Project {
 
     pub fn import_srt(&mut self, text: &str) -> usize {
         let mut added = 0;
-        let normalized = text.replace("\r\n", "\n");
+        let normalized = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
         for block in normalized.split("\n\n") {
             let mut lines = block.lines().filter(|line| !line.trim().is_empty());
             let first = lines.next();
@@ -856,7 +1055,7 @@ impl Project {
         self.clips.iter().map(|clip| clip.end).max().unwrap_or(0)
     }
 
-    fn track_of(&self, kind: TrackKind) -> usize {
+    pub fn track_of(&self, kind: TrackKind) -> usize {
         self.tracks.iter().position(|track| track.kind == kind).unwrap_or(0)
     }
 
@@ -937,15 +1136,12 @@ impl Project {
         if frame <= clip.start || frame >= clip.end {
             return;
         }
-        let mut right = clip.clone();
-        clip.end = frame;
-        right.offset += frame - right.start;
-        right.start = frame;
+        let right = clip.cut(frame);
         self.clips.push(right);
     }
 
     pub fn to_json(&self) -> serde_json::Result<String> {
-        serde_json::to_string_pretty(self)
+        serde_json::to_string(self)
     }
 
     pub fn from_json(text: &str) -> serde_json::Result<Self> {
@@ -965,11 +1161,14 @@ impl Project {
         let last = self.tracks.len() - 1;
         for clip in &mut self.clips {
             clip.track = clip.track.min(last);
-            clip.end = clip.end.max(clip.start + 1);
+            clip.start = clip.start.min(MAX_FRAME - 1);
+            clip.end = clip.end.clamp(clip.start + 1, MAX_FRAME);
             clip.speed = clip.speed.clamp(0.1, 16.0);
-            for param in [&mut clip.x, &mut clip.y, &mut clip.scale, &mut clip.rotation, &mut clip.opacity, &mut clip.volume] {
-                param.keys.sort_by_key(|key| key.frame);
-                param.keys.dedup_by_key(|key| key.frame);
+            for param in clip.params_mut() {
+                param.tidy();
+            }
+            if let Some(inner) = &mut clip.nested {
+                Arc::make_mut(inner).sanitize();
             }
         }
     }
@@ -979,43 +1178,38 @@ pub const MAX_NESTING: u32 = 8;
 
 const MAX_SOURCE_FPS: f32 = 120.0;
 
-fn has_keyframes(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(map) => map.iter().any(|(name, item)| (name == "keys" && item.as_array().is_some_and(|keys| !keys.is_empty())) || (name == "expression" && item.is_string()) || has_keyframes(item)),
-        serde_json::Value::Array(items) => items.iter().any(has_keyframes),
-        _ => false,
-    }
-}
+const DEFAULT_FPS: u32 = 30;
 
-fn scale_keyframes(value: &mut serde_json::Value, ratio: f64) {
-    match value {
-        serde_json::Value::Object(map) => {
-            if map.contains_key("ease") && map.contains_key("value") {
-                if let Some(frame) = map.get("frame").and_then(serde_json::Value::as_f64) {
-                    map.insert("frame".to_string(), serde_json::json!((frame * ratio).round() as u32));
-                }
-            }
-            for item in map.values_mut() {
-                scale_keyframes(item, ratio);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                scale_keyframes(item, ratio);
-            }
-        }
-        _ => {}
-    }
-}
+const MIN_SPEED: f32 = 0.01;
+
+const MAX_FRAME: u32 = i32::MAX as u32;
 
 pub fn media_key(path: &str, seconds: f64) -> String {
     format!("{path}\u{0}{}", (seconds * 1000.0).round() as i64)
 }
 
+struct Snapshot {
+    settings: Project,
+    clips: Vec<Arc<Clip>>,
+}
+
+impl Snapshot {
+    fn new(mut project: Project, neighbour: Option<&Snapshot>) -> Self {
+        let clips = std::mem::take(&mut project.clips);
+        let known = |index: usize, clip: &Clip| neighbour.and_then(|other| other.clips.get(index)).filter(|other| ***other == *clip).cloned();
+        let clips = clips.into_iter().enumerate().map(|(index, clip)| known(index, &clip).unwrap_or_else(|| Arc::new(clip))).collect();
+        Self { settings: project, clips }
+    }
+
+    fn restore(self) -> Project {
+        Project { clips: self.clips.into_iter().map(|clip| Arc::try_unwrap(clip).unwrap_or_else(|shared| (*shared).clone())).collect(), ..self.settings }
+    }
+}
+
 #[derive(Default)]
 pub struct History {
-    undo: Vec<Project>,
-    redo: Vec<Project>,
+    undo: std::collections::VecDeque<Snapshot>,
+    redo: Vec<Snapshot>,
 }
 
 impl History {
@@ -1023,40 +1217,39 @@ impl History {
 
     pub fn record(&mut self, before: Project) {
         if self.undo.len() == Self::LIMIT {
-            self.undo.remove(0);
+            self.undo.pop_front();
         }
-        self.undo.push(before);
+        let snapshot = Snapshot::new(before, self.undo.back());
+        self.undo.push_back(snapshot);
         self.redo.clear();
     }
 
     pub fn undo(&mut self, current: &mut Project) -> bool {
-        match self.undo.pop() {
-            Some(previous) => {
-                self.redo.push(std::mem::replace(current, previous));
-                true
-            }
-            None => false,
-        }
+        let Some(previous) = self.undo.pop_back() else { return false };
+        let replaced = std::mem::take(current);
+        self.redo.push(Snapshot::new(replaced, Some(&previous)));
+        *current = previous.restore();
+        true
     }
 
     pub fn redo(&mut self, current: &mut Project) -> bool {
-        match self.redo.pop() {
-            Some(next) => {
-                self.undo.push(std::mem::replace(current, next));
-                true
-            }
-            None => false,
-        }
+        let Some(next) = self.redo.pop() else { return false };
+        let replaced = std::mem::take(current);
+        self.undo.push_back(Snapshot::new(replaced, Some(&next)));
+        *current = next.restore();
+        true
     }
 }
 
 fn srt_seconds(text: &str) -> Option<f64> {
-    let cleaned = text.trim().replace(',', ".");
-    let mut parts = cleaned.split(':');
-    let hours: f64 = parts.next()?.parse().ok()?;
-    let minutes: f64 = parts.next()?.parse().ok()?;
-    let seconds: f64 = parts.next()?.parse().ok()?;
-    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+    let cleaned = text.split_whitespace().next()?.replace(',', ".");
+    let parts: Vec<f64> = cleaned.split(':').map(|part| part.parse().ok()).collect::<Option<_>>()?;
+    let total = match parts[..] {
+        [hours, minutes, seconds] => hours * 3600.0 + minutes * 60.0 + seconds,
+        [minutes, seconds] => minutes * 60.0 + seconds,
+        _ => return None,
+    };
+    (total.is_finite() && total >= 0.0).then_some(total)
 }
 
 pub fn timecode(frame: u32, fps: u32) -> String {
@@ -1152,8 +1345,8 @@ mod tests {
     fn snapping_finds_close_points() {
         let mut project = Project::default();
         project.clips.push(project.new_clip(Shape::Solid, 100));
-        assert_eq!(project.snap(103, None, 0, 5), 100);
-        assert_eq!(project.snap(120, None, 0, 5), 120);
+        assert_eq!(project.snap(103, &[], 0, 5), 100);
+        assert_eq!(project.snap(120, &[], 0, 5), 120);
     }
 
     #[test]
@@ -1218,6 +1411,156 @@ mod tests {
         assert_eq!((project.clips[0].end, project.clips[1].start), (10, 10));
         project.split(0, 500);
         assert_eq!(project.clips.len(), 2);
+    }
+
+    fn keyed_media(project: &Project) -> Clip {
+        let mut clip = project.new_media_clip("a.mp4", 30, Some((16, 16)), 4.0);
+        clip.x.set_key(40, 5.0);
+        clip.effects.push(Effect::create("Glow").unwrap());
+        clip.effects[0].params_mut()[0].set_key(50, 9.0);
+        clip
+    }
+
+    #[test]
+    fn moving_a_clip_carries_every_key_with_it() {
+        let project = Project::default();
+        let mut clip = keyed_media(&project);
+        clip.move_to(10);
+        assert_eq!((clip.start, clip.length()), (10, 120));
+        assert_eq!((clip.x.keys[0].frame, clip.effects[0].params()[0].keys[0].frame), (20, 30));
+        let mut project = Project { clips: vec![project.new_clip(Shape::Solid, 0), keyed_media(&Project::default())], ..Project::default() };
+        project.clips[0].end = 30;
+        project.ripple_delete(0);
+        assert_eq!((project.clips[0].start, project.clips[0].x.keys[0].frame), (0, 10));
+    }
+
+    #[test]
+    fn splitting_keeps_the_picture_at_every_frame() {
+        for (speed, reverse) in [(1.0, false), (2.0, false), (0.5, false), (1.0, true), (2.0, true)] {
+            let mut project = Project::default();
+            let mut clip = project.new_media_clip("a.mp4", 10, Some((16, 16)), 4.0);
+            (clip.speed, clip.reverse, clip.offset) = (speed, reverse, 6);
+            clip.fade_in = 5;
+            clip.fade_out = 5;
+            let before: Vec<f64> = (10..130).map(|frame| clip.media_seconds(frame, 30)).collect();
+            project.clips.push(clip);
+            project.split(0, 50);
+            let after: Vec<f64> = (10..130).map(|frame| project.clips.iter().find(|clip| frame >= clip.start && frame < clip.end).unwrap().media_seconds(frame, 30)).collect();
+            assert_eq!(before, after, "speed {speed} reverse {reverse}");
+            assert_eq!((project.clips[0].fade_out, project.clips[1].fade_in), (0, 0));
+            assert_eq!((project.clips[0].fade_in, project.clips[1].fade_out), (5, 5));
+        }
+    }
+
+    #[test]
+    fn trimming_never_shifts_the_picture() {
+        for reverse in [false, true] {
+            let project = Project::default();
+            let mut clip = project.new_media_clip("a.mp4", 60, Some((16, 16)), 2.0);
+            (clip.speed, clip.reverse, clip.offset) = (2.0, reverse, 20);
+            let at = |clip: &Clip| clip.media_seconds(90, 30);
+            let expected = at(&clip);
+            clip.trim_start(70);
+            assert_eq!(at(&clip), expected);
+            clip.trim_start(0);
+            assert_eq!(at(&clip), expected);
+            clip.trim_end(100);
+            assert_eq!(at(&clip), expected);
+            clip.trim_end(5000);
+            assert_eq!(at(&clip), expected);
+        }
+    }
+
+    #[test]
+    fn aspect_changes_move_keyframes_too() {
+        let mut project = Project::default();
+        let mut clip = project.new_clip(Shape::Solid, 0);
+        clip.x.set_key(0, 960.0);
+        clip.scale.set_key(0, 100.0);
+        project.clips.push(clip);
+        project.set_aspect(960, 540);
+        assert_eq!((project.clips[0].x.keys[0].value, project.clips[0].scale.keys[0].value), (480.0, 50.0));
+    }
+
+    #[test]
+    fn nested_projects_are_repaired_and_follow_speed() {
+        let mut project = Project::default();
+        project.clips.push(project.new_media_clip("a.mp4", 10, Some((16, 16)), 4.0));
+        project.nest(0);
+        project.clips[0].speed = 2.0;
+        let mut found = Vec::new();
+        project.wanted_media(20, 0, &mut found);
+        assert_eq!(found[0].1, 20.0 / 30.0);
+        Arc::make_mut(project.clips[0].nested.as_mut().unwrap()).clips[0].track = 99;
+        let loaded = Project::from_json(&project.to_json().unwrap()).unwrap();
+        assert_eq!(loaded.clips[0].nested.as_ref().unwrap().clips[0].track, 3);
+    }
+
+    #[test]
+    fn deep_nesting_stops_where_files_still_load() {
+        let mut project = Project::default();
+        project.clips.push(project.new_clip(Shape::Solid, 0));
+        for _ in 0..40 {
+            project.nest(0);
+        }
+        assert_eq!(project.nesting(), MAX_NESTING);
+        assert_eq!(Project::from_json(&project.to_json().unwrap()).unwrap(), project);
+    }
+
+    #[test]
+    fn extreme_clip_positions_do_not_overflow() {
+        let mut project = Project::default();
+        let mut clip = project.new_clip(Shape::Solid, 0);
+        (clip.start, clip.end) = (u32::MAX, u32::MAX);
+        project.clips.push(clip);
+        project.sanitize();
+        assert!(project.clips[0].start < project.clips[0].end);
+    }
+
+    #[test]
+    fn saved_projects_are_small_and_complete() {
+        let mut project = Project::default();
+        project.clips.push(keyed_media(&project));
+        let text = project.to_json().unwrap();
+        assert!(!text.contains('\n') && !text.contains("text_style"));
+        assert_eq!(Project::from_json(&text).unwrap(), project);
+        let mut full = serde_json::to_value(&project).unwrap();
+        full["clips"][0]["text_style"] = serde_json::to_value(TextStyle::default()).unwrap();
+        assert_eq!(Project::from_json(&serde_json::to_string_pretty(&full).unwrap()).unwrap(), project);
+    }
+
+    #[test]
+    fn history_shares_unchanged_clips() {
+        let mut project = Project::default();
+        project.clips = vec![project.new_clip(Shape::Solid, 0), project.new_clip(Shape::Ellipse, 0)];
+        let original = project.clone();
+        let mut history = History::default();
+        for step in 0..150 {
+            history.record(project.clone());
+            project.clips[0].width = step as f32;
+        }
+        assert_eq!(history.undo.len(), History::LIMIT);
+        assert!(Arc::ptr_eq(&history.undo[0].clips[1], &history.undo[99].clips[1]));
+        let last = project.clone();
+        while history.undo(&mut project) {}
+        assert_eq!(project.clips[1], original.clips[1]);
+        while history.redo(&mut project) {}
+        assert_eq!(project, last);
+    }
+
+    #[test]
+    fn short_srt_times_and_position_tags_are_read() {
+        let mut project = Project::default();
+        assert_eq!(project.import_srt("\u{feff}1\n00:01,000 --> 00:02,000 X1:40 Y1:20\nHi\n"), 1);
+        assert_eq!((project.clips[0].start, project.clips[0].end), (30, 60));
+    }
+
+    #[test]
+    fn expressions_follow_the_project_frame_rate() {
+        let mut clip = Project::default().new_clip(Shape::Solid, 0);
+        clip.x.expression = Some("time * 10".into());
+        assert_eq!(clip.at_time(60.0, 60).x.base, 10.0);
+        assert_eq!(clip.at_time(60.0, 30).x.base, 20.0);
     }
 
     #[test]

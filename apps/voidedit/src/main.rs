@@ -22,7 +22,7 @@ impl egui_software_backend::App for Software {
     }
 
     fn on_exit(&mut self, _context: &eframe::egui::Context) {
-        self.0.save_now();
+        self.0.close();
     }
 }
 

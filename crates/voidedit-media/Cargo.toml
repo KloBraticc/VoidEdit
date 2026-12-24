@@ -8,7 +8,7 @@ license.workspace = true
 voidedit-audio.workspace = true
 voidedit-render.workspace = true
 voidedit-core.workspace = true
-cpal = "0.15"
+cpal = "0.17"
 filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "5ed4952" }
 filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "5ed4952" }
 filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "5ed4952" }

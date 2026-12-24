@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use effectcraft_expr::Expressions;
 use effectcraft_keyframe::Value as Val;
@@ -34,6 +34,11 @@ pub struct Engine {
     fps: f64,
 }
 
+fn decode(bytes: &[u8]) -> Option<Arc<Image>> {
+    let picture = image::load_from_memory(bytes).ok()?.into_rgba8();
+    Some(Arc::new(Image::from_rgba8(picture.width(), picture.height(), picture.as_raw())))
+}
+
 #[derive(Default)]
 struct Pictures {
     loaded: Mutex<HashMap<String, Option<Arc<Image>>>>,
@@ -41,14 +46,8 @@ struct Pictures {
 
 impl FootageSource for Pictures {
     fn frame(&self, _item: ItemId, footage: &Footage, _t: Tick) -> Option<Arc<Image>> {
-        let mut loaded = self.loaded.lock().ok()?;
-        loaded
-            .entry(footage.path.clone())
-            .or_insert_with(|| {
-                let picture = image::open(&footage.path).ok()?.into_rgba8();
-                Some(Arc::new(Image::from_rgba8(picture.width(), picture.height(), picture.as_raw())))
-            })
-            .clone()
+        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        loaded.entry(footage.path.clone()).or_insert_with(|| decode(&std::fs::read(&footage.path).ok()?)).clone()
     }
 }
 
@@ -122,10 +121,7 @@ fn style_properties(kind: i64) -> Option<(&'static str, Vec<(&'static str, &'sta
     })
 }
 
-fn add_styles_and_cameras(project: &mut Project, comp_id: ItemId, layers: &[Value], assets: &HashMap<String, ItemId>, bindings: &mut Vec<Binding>, warnings: &mut Vec<String>, depth: u32) {
-    if depth > 12 {
-        return;
-    }
+fn add_styles_and_cameras(project: &mut Project, comp_id: ItemId, layers: &[Value], bindings: &mut Vec<Binding>, warnings: &mut Vec<String>) {
     let size = project.comp(comp_id).map_or((1920, 1080), |comp| (comp.width, comp.height));
     let mut remaining: Vec<LayerId> = project.comp(comp_id).map_or_else(Vec::new, |comp| comp.layers.iter().map(|layer| layer.id).collect());
     for json in layers {
@@ -184,10 +180,6 @@ fn add_styles_and_cameras(project: &mut Project, comp_id: ItemId, layers: &[Valu
                 }
             }
         }
-        if kind == 0 {
-            let inner_id = json.get("refId").and_then(Value::as_str).and_then(|reference| assets.get(reference)).copied();
-            let _ = inner_id;
-        }
     }
 }
 
@@ -196,12 +188,11 @@ impl Engine {
         let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
         let folder = Path::new(path).parent().map_or_else(String::new, |parent| parent.to_string_lossy().into_owned());
         let name = Path::new(path).file_stem().map_or_else(|| "Animation".to_string(), |stem| stem.to_string_lossy().into_owned());
-        let images = std::env::temp_dir().join("voidedit-lottie-images");
-        let _ = std::fs::create_dir_all(&images);
+        let mut embedded = HashMap::new();
         let mut store = |image: &effectcraft_lottie::ImportedImage| {
-            let file = images.join(format!("{}-{}.{}", std::process::id(), image.id.replace(['/', '\\', ':'], "_"), image.ext));
-            std::fs::write(&file, &image.bytes).ok()?;
-            Some(file.to_string_lossy().into_owned())
+            let name = format!("embedded:{}", image.id);
+            embedded.insert(name.clone(), decode(&image.bytes));
+            Some(name)
         };
         let mut project = Project::default();
         let result = effectcraft_lottie::import(&mut project, &bytes, &name, &folder, &mut store).map_err(|error| error.to_string())?;
@@ -210,7 +201,7 @@ impl Engine {
         let document = if bytes.starts_with(b"PK") { None } else { serde_json::from_slice::<Value>(&bytes).ok() };
         if let Some(document) = &document {
             let root = document.get("layers").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-            add_styles_and_cameras(&mut project, result.comp, root, &HashMap::new(), &mut bindings, &mut warnings, 0);
+            add_styles_and_cameras(&mut project, result.comp, root, &mut bindings, &mut warnings);
             let has_nested_extras = document.get("assets").and_then(Value::as_array).is_some_and(|assets| assets.iter().any(|asset| asset.get("layers").and_then(Value::as_array).is_some_and(|layers| layers.iter().any(|layer| layer.get("sy").is_some() || layer.get("ty").and_then(Value::as_i64) == Some(13)))));
             if has_nested_extras {
                 warnings.push("layer styles or cameras inside precomps".to_string());
@@ -219,11 +210,11 @@ impl Engine {
             warnings.push("layer styles and cameras in .lottie packages".to_string());
         }
         let fps = project.comp(result.comp).map_or(30.0, |comp| comp.frame_rate.as_f64());
-        Ok(Engine { project: Mutex::new(project), comp: result.comp, bindings, footage: Pictures::default(), warnings, fps })
+        Ok(Engine { project: Mutex::new(project), comp: result.comp, bindings, footage: Pictures { loaded: Mutex::new(embedded) }, warnings, fps })
     }
 
     pub fn render(&self, frame: f32, scale: f32) -> Option<voidedit_core::RgbaImage> {
-        let mut project = self.project.lock().ok()?;
+        let mut project = self.project.lock().unwrap_or_else(PoisonError::into_inner);
         for binding in &self.bindings {
             let Some(layer) = project.comp_mut(binding.comp).and_then(|comp| comp.layers.iter_mut().find(|layer| layer.id == binding.layer)) else { continue };
             let Some(property) = layer.props.prop_mut(&binding.path) else { continue };
@@ -245,10 +236,8 @@ impl Engine {
 }
 
 pub fn engine(path: &str) -> Result<Arc<Engine>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Result<Arc<Engine>, String>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let mut cache = cache.lock().map_err(|error| error.to_string())?;
-    cache.entry(path.to_string()).or_insert_with(|| std::panic::catch_unwind(|| Engine::load(path)).unwrap_or_else(|_| Err("The animation engine could not load this file".to_string())).map(Arc::new)).clone()
+    static ENGINES: crate::FileCache<Engine> = crate::FileCache::new();
+    ENGINES.get(path, |path| std::panic::catch_unwind(|| Engine::load(path)).unwrap_or_else(|_| Err("The animation engine could not load this file".to_string())))
 }
 
 #[cfg(test)]
@@ -260,7 +249,10 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join(name);
         std::fs::write(&path, text).unwrap();
-        engine(path.to_str().unwrap()).unwrap()
+        let loaded = engine(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(folder);
+        loaded
     }
 
     fn at(image: &voidedit_core::RgbaImage, x: usize, y: usize) -> [u8; 4] {
@@ -288,6 +280,17 @@ mod tests {
         let later = lottie.render(40.0, 1.0).unwrap();
         assert!(at(&later, 60, 50)[3] > 200, "{:?}", at(&later, 60, 50));
         assert_eq!(at(&later, 20, 50)[3], 0);
+    }
+
+    #[test]
+    fn embedded_images_stay_in_memory_and_apart() {
+        const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        const BLUE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+        let source = |data: &str| format!(r#"{{"w":10,"h":10,"fr":30,"ip":0,"op":60,"assets":[{{"id":"image_0","w":1,"h":1,"u":"","e":1,"p":"data:image/png;base64,{data}"}}],"layers":[{{"ty":2,"refId":"image_0","nm":"I","ind":1,"ip":0,"op":60,"ks":{{"a":{{"k":[0,0,0]}},"p":{{"k":[0,0,0]}},"s":{{"k":[1000,1000,100]}},"r":{{"k":0}},"o":{{"k":100}}}}}}]}}"#);
+        let (red, blue) = (run("red.json", &source(RED)), run("blue.json", &source(BLUE)));
+        assert_eq!(&at(&red.render(0.0, 1.0).unwrap(), 5, 5)[..3], &[255, 0, 0]);
+        assert_eq!(&at(&blue.render(0.0, 1.0).unwrap(), 5, 5)[..3], &[0, 0, 255]);
+        assert!(!std::env::temp_dir().join("voidedit-lottie-images").join(format!("{}-image_0.png", std::process::id())).exists());
     }
 
     #[test]

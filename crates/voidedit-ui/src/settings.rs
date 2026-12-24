@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,12 +56,12 @@ impl Theme {
         themes
     }
 
-    pub fn read(path: &std::path::Path) -> Option<Theme> {
+    pub fn read(path: &Path) -> Option<Theme> {
         serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     }
 
-    pub fn write(&self, path: &std::path::Path) -> bool {
-        serde_json::to_string_pretty(self).is_ok_and(|text| std::fs::write(path, text).is_ok())
+    pub fn write(&self, path: &Path) -> bool {
+        serde_json::to_vec_pretty(self).is_ok_and(|text| replace_file(path, &text).is_ok())
     }
 
     pub fn store(&self) -> bool {
@@ -91,7 +92,6 @@ pub struct Settings {
     pub ui_scale: f32,
     pub preview_quality: f32,
     pub snapping: bool,
-    pub gpu_preview: bool,
     pub system_accent: bool,
     pub caption_language: String,
     pub keys: std::collections::BTreeMap<String, String>,
@@ -99,7 +99,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { accent: [150, 100, 235], theme: Theme::default(), backdrop: Backdrop::None, wallpaper: String::new(), wallpaper_dim: 0.45, animations: true, rounded: true, motion_blur: Default::default(), auto_opacity: true, home: Default::default(), ui_scale: 1.0, preview_quality: 1.0, snapping: true, gpu_preview: false, system_accent: false, caption_language: "auto".into(), keys: Default::default() }
+        Self { accent: [150, 100, 235], theme: Theme::default(), backdrop: Backdrop::None, wallpaper: String::new(), wallpaper_dim: 0.45, animations: true, rounded: true, motion_blur: Default::default(), auto_opacity: true, home: Default::default(), ui_scale: 1.0, preview_quality: 1.0, snapping: true, system_accent: false, caption_language: "auto".into(), keys: Default::default() }
     }
 }
 
@@ -237,6 +237,17 @@ pub fn drag_window(area: usize) {
 #[cfg(not(windows))]
 pub fn drag_window(_area: usize) {}
 
+pub fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let written = std::fs::File::create(&temporary).and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all())).and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 impl Settings {
     pub fn key(&self, action: &str) -> Option<eframe::egui::Key> {
         let default = ACTIONS.iter().find(|(name, _)| *name == action).map(|(_, key)| *key)?;
@@ -266,8 +277,8 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        if let (Some(folder), Ok(text)) = (Self::folder(), serde_json::to_string_pretty(self)) {
-            let _ = std::fs::write(folder.join("settings.json"), text);
+        if let (Some(folder), Ok(text)) = (Self::folder(), serde_json::to_vec_pretty(self)) {
+            let _ = replace_file(&folder.join("settings.json"), &text);
         }
     }
 }
