@@ -1,0 +1,43 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            source: target/release/voidedit.exe
+            asset: voidedit-windows-x64.exe
+          - os: ubuntu-22.04
+            source: target/release/voidedit
+            asset: voidedit-linux-x64
+          - os: macos-15
+            source: target/release/voidedit
+            asset: voidedit-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libxkbcommon-dev libasound2-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release --locked --workspace --bins --tests
+      - run: cargo test --release --locked --workspace --bins --tests
+      - run: cp ${{ matrix.source }} ${{ matrix.asset }}
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 30
