@@ -18,6 +18,7 @@ eframe.workspace = true
 rfd.workspace = true
 raw-window-handle = "0.6"
 egui-phosphor = "0.12"
+epaint_default_fonts = "0.34"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 
 [target.'cfg(windows)'.dependencies]

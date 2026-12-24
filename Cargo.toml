@@ -20,7 +20,7 @@ voidedit-ui = { path = "crates/voidedit-ui" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 rayon = "1"
-eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.34", default-features = false, features = ["glow", "x11", "wayland"] }
 rfd = "0.15"
 
 [profile.release]
@@ -30,6 +30,72 @@ codegen-units = 16
 incremental = true
 strip = "symbols"
 panic = "unwind"
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.voidedit-ui]
+opt-level = "s"
+
+[profile.release.package.ab_glyph_rasterizer]
+opt-level = 3
+
+[profile.release.package.filmcraft-aac]
+opt-level = 3
+
+[profile.release.package.filmcraft-av1]
+opt-level = 3
+
+[profile.release.package.filmcraft-codecs]
+opt-level = 3
+
+[profile.release.package.filmcraft-h264]
+opt-level = 3
+
+[profile.release.package.filmcraft-h264enc]
+opt-level = 3
+
+[profile.release.package.filmcraft-hevc]
+opt-level = 3
+
+[profile.release.package.filmcraft-prores]
+opt-level = 3
+
+[profile.release.package.filmcraft-vp8]
+opt-level = 3
+
+[profile.release.package.filmcraft-vp9]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.matrixmultiply]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.vello_cpu]
+opt-level = 3
+
+[profile.release.package.effectcraft-keyframe]
+opt-level = 3
+
+[profile.release.package.egui_software_backend]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
 
 [profile.dev]
 opt-level = 1

@@ -179,8 +179,7 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &egui::Context, update_status: Arc<Mutex<String>>) -> Self {
-        let mut fonts = egui::FontDefinitions::default();
-        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        let mut fonts = interface_fonts();
         #[cfg(windows)]
         if let Some(font) = std::env::var_os("WINDIR").and_then(|folder| std::fs::read(std::path::Path::new(&folder).join("Fonts").join("segoeui.ttf")).ok()) {
             fonts.font_data.insert("system".to_string(), egui::FontData::from_owned(font).into());
@@ -3010,6 +3009,24 @@ fn system_fonts() -> &'static [(String, String)] {
         fonts.sort();
         fonts
     })
+}
+
+fn interface_fonts() -> egui::FontDefinitions {
+    let smaller = |font: &'static [u8], scale: f32| egui::FontData::from_static(font).tweak(egui::FontTweak { scale, ..Default::default() });
+    let mut fonts = egui::FontDefinitions::empty();
+    for (name, data) in [
+        ("text", egui::FontData::from_static(epaint_default_fonts::UBUNTU_LIGHT)),
+        ("code", egui::FontData::from_static(voidedit_fx::JETBRAINS_MONO_REGULAR)),
+        ("emoji", smaller(epaint_default_fonts::NOTO_EMOJI_REGULAR, 0.81)),
+        ("symbols", smaller(epaint_default_fonts::EMOJI_ICON, 0.9)),
+    ] {
+        fonts.font_data.insert(name.to_string(), data.into());
+    }
+    let family = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<String>>();
+    fonts.families.insert(egui::FontFamily::Proportional, family(&["text", "emoji", "symbols"]));
+    fonts.families.insert(egui::FontFamily::Monospace, family(&["code", "text", "emoji", "symbols"]));
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    fonts
 }
 
 fn settled(ui: &mut egui::Ui, name: &str, current: u32, range: std::ops::RangeInclusive<u32>, suffix: &str) -> u32 {

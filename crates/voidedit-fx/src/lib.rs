@@ -7,6 +7,7 @@ use effectcraft_effects::{all, default_value, find, Buf, EffectCtx, EffectEnv, P
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
+pub use effectcraft_text::fonts::{INTER_MEDIUM, JETBRAINS_MONO_REGULAR};
 use voidedit_core::{LibValue, Param};
 
 type Stamp = Option<(std::time::SystemTime, u64)>;

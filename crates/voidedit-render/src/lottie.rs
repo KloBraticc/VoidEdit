@@ -460,7 +460,7 @@ fn gradient_shader(item: &Value, time: f32, alpha: f32) -> Option<Shader<'static
     let (ex, ey) = pair(item.get("e"), time, (0.0, 0.0));
     if item.get("t").and_then(Value::as_i64) == Some(2) {
         let radius = ((ex - sx).powi(2) + (ey - sy).powi(2)).sqrt().max(0.01);
-        RadialGradient::new(Point::from_xy(sx, sy), Point::from_xy(sx, sy), radius, stops, SpreadMode::Pad, Transform::identity())
+        RadialGradient::new(Point::from_xy(sx, sy), 0.0, Point::from_xy(sx, sy), radius, stops, SpreadMode::Pad, Transform::identity())
     } else {
         LinearGradient::new(Point::from_xy(sx, sy), Point::from_xy(ex, ey), stops, SpreadMode::Pad, Transform::identity())
     }

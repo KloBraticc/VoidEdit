@@ -565,7 +565,7 @@ fn draw_glyph(font: &impl Font, c: char, size: f32, pen: f32, baseline: f32, wid
 
 fn default_font() -> Option<&'static FontArc> {
     static LOADED: OnceLock<Option<FontArc>> = OnceLock::new();
-    LOADED.get_or_init(|| FontArc::try_from_slice(include_bytes!("../../../assets/Inter-Medium.ttf")).ok()).as_ref()
+    LOADED.get_or_init(|| FontArc::try_from_slice(voidedit_fx::INTER_MEDIUM).ok()).as_ref()
 }
 
 fn custom_font(path: &str) -> Option<Arc<FontArc>> {
