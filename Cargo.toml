@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/voidedit-audio", "crates/voidedit-core", "crates/voidedit-render", "crates/voidedit-ui", "crates/voidedit-media", "crates/voidedit-export", "crates/voidedit-fx", "crates/voidedit-speech", "crates/voidedit-update", "apps/voidedit"]
+members = ["crates/voidedit-audio", "crates/voidedit-core", "crates/voidedit-render", "crates/voidedit-ui", "crates/voidedit-media", "crates/voidedit-export", "crates/voidedit-fx", "crates/voidedit-net", "crates/voidedit-speech", "crates/voidedit-update", "apps/voidedit"]
 
 [workspace.package]
 version = "1.0.2"
@@ -15,6 +15,7 @@ voidedit-render = { path = "crates/voidedit-render" }
 voidedit-media = { path = "crates/voidedit-media" }
 voidedit-export = { path = "crates/voidedit-export" }
 voidedit-fx = { path = "crates/voidedit-fx" }
+voidedit-net = { path = "crates/voidedit-net" }
 voidedit-ui = { path = "crates/voidedit-ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

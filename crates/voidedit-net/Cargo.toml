@@ -1,0 +1,15 @@
+[package]
+name = "voidedit-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2 = "0.10"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+native-tls = "0.2"
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+ureq = { version = "2", default-features = false, features = ["tls"] }
