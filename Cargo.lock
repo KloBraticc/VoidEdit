@@ -5018,7 +5018,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voidedit"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -5034,14 +5034,14 @@ dependencies = [
 
 [[package]]
 name = "voidedit-audio"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "voidedit-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -5050,7 +5050,7 @@ dependencies = [
 
 [[package]]
 name = "voidedit-export"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "filmcraft-aac",
  "filmcraft-h264enc",
@@ -5065,7 +5065,7 @@ dependencies = [
 
 [[package]]
 name = "voidedit-fx"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "effectcraft-effects",
  "effectcraft-expr",
@@ -5083,7 +5083,7 @@ dependencies = [
 
 [[package]]
 name = "voidedit-media"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "cpal",
  "filmcraft-codecs",
@@ -5096,7 +5096,7 @@ dependencies = [
 
 [[package]]
 name = "voidedit-net"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "native-tls",
  "sha2",
@@ -5105,7 +5105,7 @@ dependencies = [
 
 [[package]]
 name = "voidedit-render"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "ab_glyph",
  "image",
@@ -5119,7 +5119,7 @@ dependencies = [
 
 [[package]]
 name = "voidedit-speech"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "matrixmultiply",
  "rayon",
@@ -5129,7 +5129,7 @@ dependencies = [
 
 [[package]]
 name = "voidedit-ui"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "eframe",
  "egui-phosphor",
@@ -5153,7 +5153,7 @@ dependencies = [
 
 [[package]]
 name = "voidedit-update"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "self-replace",
  "serde_json",
